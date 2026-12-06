@@ -49,6 +49,7 @@ def test_invalid_configs_are_rejected(tmp_path: Path, text: str) -> None:
 
 
 CLOSED_BOOK = '[retrieval]\nkind = "none"\n[generation]\nprompt = "closed-book-v1"\n'
+ORACLE = BASE + 'retrieval_depth = 10\n[retrieval]\nkind = "oracle"\n[generation]\n'
 
 
 def test_closed_book_config(tmp_path: Path) -> None:
@@ -62,7 +63,16 @@ def test_closed_book_config(tmp_path: Path) -> None:
     ("text", "message"),
     [
         (BASE + '[retrieval]\nkind = "none"\n', "needs a \\[generation\\] section"),
-        (BASE + '[retrieval]\nkind = "oracle"\n[generation]\nprompt = "closed-book-v1"\n', "only"),
+        (ORACLE + 'prompt = "closed-book-v1"\ncontext_k = 5\n', "does not fit retrieval"),
+        (BASE + '[retrieval]\nkind = "none"\n[generation]\nprompt = "rag-v1"\n', "does not fit"),
+        (ORACLE + 'prompt = "rag-v1"\n', "context_k is required"),
+        (BASE + CLOSED_BOOK + "context_k = 5\n", "context_k is required with retrieval"),
+        (ORACLE + 'prompt = "rag-v1"\ncontext_k = 60\n', "less than or equal to 50"),
+        (
+            BASE + 'retrieval_depth = 5\n[retrieval]\nkind = "oracle"\n'
+            '[generation]\nprompt = "rag-v1"\ncontext_k = 10\n',
+            "cannot exceed retrieval_depth",
+        ),
         (BASE + CLOSED_BOOK.replace("closed-book-v1", "v0"), "unknown prompt"),
         (BASE + CLOSED_BOOK + "max_tokens = 0\n", "greater than or equal to 1"),
     ],
@@ -70,6 +80,16 @@ def test_closed_book_config(tmp_path: Path) -> None:
 def test_invalid_generation_configs(tmp_path: Path, text: str, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         load_config(_write(tmp_path, text))
+
+
+ORACLE_RAG = BASE + '[retrieval]\nkind = "oracle"\n[generation]\nprompt = "rag-v1"\n'
+
+
+def test_rag_config(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, ORACLE_RAG + "context_k = 10\n"))
+    assert config.generation == Generation(prompt="rag-v1", max_tokens=64, context_k=10)
+    closed = load_config(_write(tmp_path, BASE + CLOSED_BOOK))
+    assert "context_k" not in closed.canonical()["generation"]  # closed-book hash unchanged
 
 
 def test_optional_sections_do_not_change_existing_hashes() -> None:

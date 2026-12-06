@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.generation.prompts import PROMPTS
+from app.generation.prompts import PROMPTS, get_prompt
 
 
 class _Strict(BaseModel):
@@ -51,6 +51,7 @@ class Generation(_Strict):
 
     prompt: str
     max_tokens: int = Field(default=64, ge=1, le=1024)
+    context_k: int | None = Field(default=None, ge=1, le=50)
 
     @field_validator("prompt")
     @classmethod
@@ -71,12 +72,21 @@ class RunConfig(_Strict):
     generation: Generation | None = None
 
     @model_validator(mode="after")
-    def _supported(self) -> "RunConfig":
-        closed_book = isinstance(self.retrieval, NoRetrieval)
-        if closed_book and self.generation is None:
-            raise ValueError("retrieval kind 'none' needs a [generation] section")
-        if not closed_book and self.generation is not None:
-            raise ValueError("generation is only supported with retrieval kind 'none' so far")
+    def _consistent(self) -> "RunConfig":
+        retrieves = not isinstance(self.retrieval, NoRetrieval)
+        generation = self.generation
+        if generation is None:
+            if not retrieves:
+                raise ValueError("retrieval kind 'none' needs a [generation] section")
+            return self
+        if get_prompt(generation.prompt).uses_context != retrieves:
+            raise ValueError(
+                f"prompt {generation.prompt!r} does not fit retrieval kind {self.retrieval.kind!r}"
+            )
+        if retrieves != (generation.context_k is not None):
+            raise ValueError("context_k is required with retrieval, and only then")
+        if generation.context_k is not None and generation.context_k > self.retrieval_depth:
+            raise ValueError("context_k cannot exceed retrieval_depth")
         return self
 
     def canonical(self) -> dict[str, object]:

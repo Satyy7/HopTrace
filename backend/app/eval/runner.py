@@ -20,7 +20,7 @@ import statistics
 import time
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -30,7 +30,7 @@ from app.artifacts import create_run_dir, git_dirty, git_sha
 from app.data import download
 from app.data.chunkset import chunkset_dir, load_gold
 from app.data.gold import GoldFact
-from app.data.multihop import Query, QueryType, load_dataset
+from app.data.multihop import Article, Query, QueryType, load_dataset
 from app.data.splits import Split, load_split
 from app.eval.answers import AnswerScore, Verdict, score_answer, summarize
 from app.eval.config import RunConfig
@@ -50,6 +50,7 @@ class RunInputs:
     split: str
     split_sha256: str
     dataset_sha256: dict[str, str]
+    articles: dict[str, Article] = field(default_factory=dict)  # by doc_id, for prompt excerpts
 
 
 async def _execute(
@@ -245,5 +246,6 @@ def load_run_inputs(
         split=str(split),
         split_sha256=split_hash,
         dataset_sha256=dataset_sha256,
+        articles={a.doc_id: a for a in dataset.articles},
     )
     return inputs, set_dir

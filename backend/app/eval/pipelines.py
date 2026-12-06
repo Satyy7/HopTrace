@@ -1,5 +1,6 @@
 """The pipeline interface the runner evaluates, plus the reference pipelines."""
 
+import asyncio
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ import numpy as np
 
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
-from app.data.multihop import Query
+from app.data.multihop import Article, Query
 from app.eval.config import (
     DenseRetrieval,
     NoRetrieval,
@@ -21,8 +22,10 @@ from app.gateway.budget import Category
 from app.gateway.client import Gateway
 from app.gateway.models import GENERATOR, chat_body
 from app.gateway.tracing import Tracer
-from app.generation.prompts import Prompt, get_prompt
+from app.generation.prompts import Excerpt, Prompt, get_prompt
 from app.retrieval.qdrant import QdrantStore
+
+_PLAN_CONCURRENCY = 16  # retrievals in flight while planning a paid run
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,7 @@ class QueryOutput:
 class Pipeline(Protocol):
     """Anything that turns a query into a ``QueryOutput``."""
 
-    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
         """Request bodies of the paid calls ``run`` will make, for the pre-flight estimate."""
         ...
 
@@ -53,7 +56,7 @@ class Pipeline(Protocol):
 class _Free:
     """Mixin for pipelines that make no paid calls."""
 
-    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
         """No paid calls."""
         return []
 
@@ -110,49 +113,89 @@ class DensePipeline(_Free):
         return QueryOutput(tuple(chunk_id for chunk_id, _ in hits), None)
 
 
-class ClosedBookPipeline:
-    """Asks the generator with no context: measures what the model already knows.
+class GeneratingPipeline:
+    """Optionally retrieves, then asks the generator for a short answer.
 
-    MultiHop-RAG's articles are 2023 news a model may have seen in training, so every
-    retrieval pipeline's answer accuracy is read against this baseline.
+    Without a retriever this is the closed-book baseline: MultiHop-RAG's articles are 2023
+    news a model may have seen in training, so every RAG pipeline's answer accuracy is read
+    against it. With a retriever, the top ``context_k`` chunks (in rank order) go into the
+    prompt as excerpts with source, time and title, and the full ranking is returned for
+    the retrieval metrics.
+
+    Rankings are memoized per query: the pre-flight estimate needs the exact prompts, so it
+    retrieves first, and the run reuses those results instead of searching again.
     """
 
     def __init__(
-        self, gateway: Gateway, tracer: Tracer, prompt: Prompt, max_tokens: int, name: str
+        self,
+        gateway: Gateway,
+        tracer: Tracer,
+        prompt: Prompt,
+        max_tokens: int,
+        name: str,
+        retriever: Pipeline | None = None,
+        context_k: int = 0,
+        excerpts: Mapping[str, Excerpt] | None = None,
     ) -> None:
         """Generate through ``gateway``; ``name`` labels the per-query traces."""
         self._gateway, self._tracer = gateway, tracer
         self._prompt, self._max_tokens, self._name = prompt, max_tokens, name
+        self._retriever, self._context_k = retriever, context_k
+        self._excerpts = excerpts or {}
+        self._rankings: dict[str, tuple[str, ...]] = {}
 
-    def _body(self, query: Query) -> dict[str, Any]:
-        return chat_body(GENERATOR, self._prompt.messages(query.query), max_tokens=self._max_tokens)
+    async def _retrieve(self, query: Query) -> tuple[str, ...] | None:
+        if self._retriever is None:
+            return None
+        if query.qid not in self._rankings:
+            output = await self._retriever.run(query)
+            self._rankings[query.qid] = output.chunk_ids or ()
+        return self._rankings[query.qid]
 
-    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
-        """One generator call per query."""
-        return [self._body(q) for q in queries]
+    def _body(self, query: Query, ranking: tuple[str, ...] | None) -> dict[str, Any]:
+        excerpts = [self._excerpts[cid] for cid in (ranking or ())[: self._context_k]]
+        messages = self._prompt.messages(query.query, excerpts)
+        return chat_body(GENERATOR, messages, max_tokens=self._max_tokens)
+
+    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+        """One generator call per query, with its retrieved context."""
+        semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
+
+        async def plan(query: Query) -> dict[str, Any]:
+            async with semaphore:
+                return self._body(query, await self._retrieve(query))
+
+        return list(await asyncio.gather(*(plan(q) for q in queries)))
 
     async def run(self, query: Query) -> QueryOutput:
-        """Generate the answer (cache hits cost $0)."""
+        """Retrieve (if configured) and generate the answer (cache hits cost $0)."""
         with self._tracer.root(
             self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
         ):
-            result = await self._gateway.chat(Category.GENERATION, self._body(query))
-        return QueryOutput(None, result.text.strip(), result.cost_usd)
+            ranking = await self._retrieve(query)
+            result = await self._gateway.chat(Category.GENERATION, self._body(query, ranking))
+        return QueryOutput(ranking, result.text.strip(), result.cost_usd)
 
 
-def build_pipeline(
+def excerpts_for(chunks: Sequence[Chunk], articles: Mapping[str, Article]) -> dict[str, Excerpt]:
+    """Every chunk as a prompt excerpt, with its article's source, time and title."""
+    return {
+        c.chunk_id: Excerpt(
+            source=articles[c.doc_id].source,
+            published_at=articles[c.doc_id].published_at,
+            title=articles[c.doc_id].title,
+            text=c.text,
+        )
+        for c in chunks
+    }
+
+
+def _retriever(
     config: RunConfig,
     chunks: Sequence[Chunk],
     gold: Mapping[str, Sequence[GoldFact]],
-    *,
-    gateway: Gateway | None = None,
-    tracer: Tracer | None = None,
-    dense: DenseInputs | None = None,
-) -> Pipeline:
-    """Instantiate the pipeline a config describes.
-
-    Generating pipelines need a gateway and tracer; dense retrieval needs ``dense``.
-    """
+    dense: DenseInputs | None,
+) -> Pipeline | None:
     match config.retrieval:
         case OracleRetrieval():
             return OraclePipeline(gold, config.retrieval_depth)
@@ -163,9 +206,45 @@ def build_pipeline(
                 raise ValueError(f"{config.name} retrieves densely: pass the dense inputs")
             return DensePipeline(dense, config.retrieval_depth)
         case NoRetrieval():
-            if config.generation is None or gateway is None or tracer is None:
-                raise ValueError(f"{config.name} generates answers: pass a gateway and tracer")
-            prompt = get_prompt(config.generation.prompt)
-            return ClosedBookPipeline(
-                gateway, tracer, prompt, config.generation.max_tokens, config.name
-            )
+            return None
+
+
+def build_pipeline(
+    config: RunConfig,
+    chunks: Sequence[Chunk],
+    gold: Mapping[str, Sequence[GoldFact]],
+    *,
+    gateway: Gateway | None = None,
+    tracer: Tracer | None = None,
+    dense: DenseInputs | None = None,
+    articles: Mapping[str, Article] | None = None,
+) -> Pipeline:
+    """Instantiate the pipeline a config describes.
+
+    Generating pipelines need a gateway and tracer (and ``articles`` when the prompt takes
+    context); dense retrieval needs ``dense``.
+    """
+    retriever = _retriever(config, chunks, gold, dense)
+    generation = config.generation
+    if generation is None:
+        if retriever is None:
+            raise ValueError(f"{config.name} neither retrieves nor generates")
+        return retriever
+    if gateway is None or tracer is None:
+        raise ValueError(f"{config.name} generates answers: pass a gateway and tracer")
+    prompt = get_prompt(generation.prompt)
+    excerpts = None
+    if prompt.uses_context:
+        if articles is None:
+            raise ValueError(f"{config.name} puts excerpts in the prompt: pass the articles")
+        excerpts = excerpts_for(chunks, articles)
+    return GeneratingPipeline(
+        gateway,
+        tracer,
+        prompt,
+        generation.max_tokens,
+        config.name,
+        retriever=retriever,
+        context_k=generation.context_k or 0,
+        excerpts=excerpts,
+    )

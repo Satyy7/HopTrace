@@ -350,6 +350,7 @@ def _generation_manifest(generation: Generation, report: PreflightReport) -> dic
             "prompt": prompt.name,
             "prompt_sha256": prompt.sha256(),
             "max_tokens": generation.max_tokens,
+            "context_k": generation.context_k,
             "preflight": {
                 "calls": report.calls,
                 "cached_calls": report.cached_calls,
@@ -404,12 +405,18 @@ async def _run_eval(
             stack.callback(tracer.close)
             gateway = await stack.enter_async_context(build_gateway(settings))
         pipeline = build_pipeline(
-            config, chunks, inputs.gold, gateway=gateway, tracer=tracer, dense=dense
+            config,
+            chunks,
+            inputs.gold,
+            gateway=gateway,
+            tracer=tracer,
+            dense=dense,
+            articles=inputs.articles,
         )
         if gateway is not None and generation is not None:
             report = gateway.preflight(
                 Category.GENERATION,
-                pipeline.planned_bodies(inputs.queries),
+                await pipeline.planned_bodies(inputs.queries),
                 approved_usd=args.approve_usd,
             )
             print(

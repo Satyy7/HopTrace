@@ -1,12 +1,34 @@
+from datetime import UTC, datetime, timedelta, timezone
+
 import pytest
 
 from app.data.multihop import NULL_ANSWER
-from app.generation.prompts import CLOSED_BOOK_V1, PROMPTS, get_prompt
+from app.generation.prompts import CLOSED_BOOK_V1, PROMPTS, RAG_V1, Excerpt, get_prompt
 
 # Runs record a prompt by name. Editing a used prompt must fail here: add a new version.
 PINNED = {
     "closed-book-v1": "21135f146ffe5093144b1f7821581a9adc730ca807960cf17870a260217616cd",
+    "rag-v1": "627c034d21d996aacfb374c856dccca63956c38152e410da37265a2bf50014de",
 }
+
+
+def test_rag_prompt_numbers_excerpts_with_source_time_and_title() -> None:
+    excerpts = [
+        Excerpt("TechCrunch", datetime(2023, 10, 1, 9, 30, tzinfo=UTC), "T1", "Body {one}."),
+        Excerpt(
+            "Wired", datetime(2023, 10, 2, 7, 0, tzinfo=timezone(timedelta(hours=2))), "T2", "B2"
+        ),
+    ]
+    _, user = RAG_V1.messages("Who?", excerpts)
+    assert user["content"] == (
+        "Excerpts:\n"
+        "[1] TechCrunch | 2023-10-01 09:30 UTC | T1\nBody {one}.\n\n"
+        "[2] Wired | 2023-10-02 05:00 UTC | T2\nB2\n\n"
+        "Question: Who?\nAnswer:"
+    )
+    assert RAG_V1.uses_context and not CLOSED_BOOK_V1.uses_context
+    with pytest.raises(ValueError, match="takes no context"):
+        CLOSED_BOOK_V1.messages("Who?", excerpts)
 
 
 def test_every_prompt_is_pinned_and_unchanged() -> None:
