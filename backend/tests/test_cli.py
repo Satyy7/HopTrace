@@ -204,10 +204,15 @@ def test_data_chunk_builds_once_and_writes_artifacts(
     assert " built at " in capsys.readouterr().out
     assert main(["data", "chunk"]) == 0
     assert "already present" in capsys.readouterr().out
-    artifacts = sorted((data_dir / "runs" / "data").glob("data-chunk-*.json"))
-    payload = json.loads(artifacts[0].read_text(encoding="utf-8"))
-    assert payload["built"] is True and payload["summary"]["facts"] == 7
-    assert payload["chunkset_id"].startswith("chunks-")
+    # Two runs in one second give "...Z.json" and "...Z-2.json", which do not sort in run
+    # order, so check the set of outcomes rather than the file order.
+    payloads = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in (data_dir / "runs" / "data").glob("data-chunk-*.json")
+    ]
+    assert sorted(p["built"] for p in payloads) == [False, True]
+    assert all(p["summary"]["facts"] == 7 for p in payloads)
+    assert len({p["chunkset_id"] for p in payloads}) == 1
 
 
 def test_data_chunk_requires_models_dir(monkeypatch: pytest.MonkeyPatch) -> None:
