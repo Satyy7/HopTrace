@@ -20,6 +20,11 @@ uv sync
 uv run hoptrace doctor        # checks Python, local models, Qdrant, API keys
 uv run hoptrace data download # MultiHop-RAG at a pinned revision, SHA-256 verified
 uv run hoptrace data validate # integrity checks, per-type stats, samples -> runs/data/
+uv run hoptrace data chunk    # content-hashed chunk set + chunk-level gold
+uv run hoptrace data split    # stratified dev/test/smoke splits (test is locked)
+uv run hoptrace eval configs/random.toml --split dev   # -> runs/eval/<run_id>/
+uv run hoptrace compare <run_a> <run_b>                # paired diffs, bootstrap CIs, McNemar
+uv run hoptrace report --split dev                     # markdown table of every dev run
 uv run pytest
 uv run ruff check . ; uv run ruff format --check .
 ```

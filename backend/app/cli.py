@@ -8,13 +8,14 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx2
 import truststore
 
-from app.artifacts import write_run_artifact
+from app.artifacts import write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
 from app.data.chunking import MAX_TOKENS, load_tokenizer, tokenizer_file
@@ -31,9 +32,16 @@ from app.data.splits import (
     write_splits,
 )
 from app.data.stats import dataset_stats, sample_queries
-from app.eval.compare import IncomparableRunsError, RunNotFoundError, compare_runs, find_run
+from app.eval.compare import (
+    IncomparableRunsError,
+    RunNotFoundError,
+    compare_runs,
+    find_run,
+    format_p_value,
+)
 from app.eval.config import load_config
 from app.eval.pipelines import build_pipeline
+from app.eval.report import render_report, select_runs
 from app.eval.runner import DatasetMismatchError, load_run_inputs, run_eval
 from app.eval.store import METRICS, RunStore
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError
@@ -343,8 +351,7 @@ def _diff_line(name: str, entry: dict[str, Any]) -> str:
         f"diff {entry['diff']:+.3f} [{low:+.3f}, {high:+.3f}]"
     )
     if "mcnemar_p" in entry:
-        # Below ~1e-308 the exact p-value underflows to 0.0; never print it as "0".
-        p_value = f"{entry['mcnemar_p']:.3g}" if entry["mcnemar_p"] > 0 else "<1e-300"
+        p_value = format_p_value(entry["mcnemar_p"])
         line += f"  McNemar p={p_value} ({entry['only_a']} vs {entry['only_b']})"
     return line
 
@@ -384,6 +391,16 @@ def _runs(args: argparse.Namespace) -> int:
             f"{r['run_id']:34} {r['split']:5} {r['status']:8} {r['git_dirty']!s:5} "
             f"{r['queries']:5} {r['errors']:3} {mean:>17}"
         )
+    return 0
+
+
+def _report(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    records = select_runs(settings.runs_dir, split=args.split, run_ids=args.runs)
+    text = render_report(records, generated_at=datetime.now(UTC), baseline=args.baseline)
+    run_id, path = write_run_text(settings.runs_dir, "reports", "report", ".md", text)
+    print(text)
+    print(f"run_id {run_id} -> {path}")
     return 0
 
 
@@ -446,6 +463,19 @@ def build_parser() -> argparse.ArgumentParser:
     runs.add_argument("--split", choices=[str(s) for s in Split], default=None)
     runs.add_argument("--metric", choices=METRICS, default="doc_complete@10")
     runs.set_defaults(func=_runs)
+    report = sub.add_parser(
+        "report", help="write a markdown table of all runs on a split to runs/reports/"
+    )
+    chosen = report.add_mutually_exclusive_group()
+    chosen.add_argument(
+        "--split",
+        choices=[str(s) for s in Split],
+        default=str(Split.DEV),
+        help="report every run on this split (default: dev)",
+    )
+    chosen.add_argument("--runs", nargs="+", metavar="RUN_ID", help="report exactly these runs")
+    report.add_argument("--baseline", metavar="RUN_ID", help="add paired diffs against this run")
+    report.set_defaults(func=_report)
     return parser
 
 

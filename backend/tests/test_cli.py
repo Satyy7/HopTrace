@@ -298,7 +298,7 @@ def test_eval_end_to_end_on_toy_data(
     assert "raw dataset differs" in capsys.readouterr().err
 
 
-def test_compare_two_toy_runs(
+def test_compare_and_report_two_toy_runs(
     toy_raw: Path,
     word_tokenizer_file: Path,
     tmp_path: Path,
@@ -334,6 +334,16 @@ def test_compare_two_toy_runs(
     assert len(list((tmp_path / "runs" / "compare").glob("compare-*.json"))) == 1
     assert main(["compare", random_run, "missing-run"]) == 2
     assert "no eval run 'missing-run'" in capsys.readouterr().err
+
+    assert main(["report", "--baseline", random_run]) == 0
+    out = capsys.readouterr().out
+    assert "# HopTrace eval report: dev split" in out
+    assert f"`{oracle}`" in out and f"## Paired comparison against `{random_run}`" in out
+    [report] = (tmp_path / "runs" / "reports").glob("report-*.md")
+    assert report.read_text(encoding="utf-8") in out
+    assert main(["report", "--runs", oracle, random_run]) == 0
+    assert main(["report", "--split", "smoke"]) == 2
+    assert "no eval runs on split 'smoke'" in capsys.readouterr().err
 
 
 def test_diff_line_never_prints_an_underflowed_p_value_as_zero() -> None:

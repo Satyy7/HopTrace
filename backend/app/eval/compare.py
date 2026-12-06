@@ -50,6 +50,11 @@ def load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return manifest, rows
 
 
+def format_p_value(p_value: float) -> str:
+    """Format a p-value; one that underflowed to 0.0 (below ~1e-308) prints as ``<1e-300``."""
+    return f"{p_value:.3g}" if p_value > 0 else "<1e-300"
+
+
 def _is_binary(metric: str) -> bool:
     return "complete@" in metric
 

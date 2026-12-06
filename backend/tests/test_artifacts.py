@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from app import artifacts
-from app.artifacts import create_run_dir, git_dirty, git_sha, write_run_artifact
+from app.artifacts import create_run_dir, git_dirty, git_sha, write_run_artifact, write_run_text
 
 
 def test_artifact_has_run_id_timestamp_and_payload(tmp_path: Path) -> None:
@@ -28,6 +28,18 @@ def test_same_second_runs_get_suffixed_ids_and_nothing_is_overwritten(
     assert (second_id, third_id) == (f"{first_id}-2", f"{first_id}-3")
     assert json.loads(first.read_text(encoding="utf-8"))["n"] == 1
     assert json.loads(second.read_text(encoding="utf-8"))["run_id"] == second_id
+
+
+def test_text_artifacts_are_written_verbatim_and_never_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_id, first = write_run_text(tmp_path, "reports", "report", ".md", "# one")
+    assert first == tmp_path / "reports" / f"{first_id}.md"
+    monkeypatch.setattr(artifacts, "datetime", _FrozenClock(first))
+    second_id, second = write_run_text(tmp_path, "reports", "report", ".md", "# two")
+    assert second_id == f"{first_id}-2"
+    assert first.read_text(encoding="utf-8") == "# one"
+    assert second.read_text(encoding="utf-8") == "# two"
 
 
 def test_gives_up_when_every_suffix_is_taken(

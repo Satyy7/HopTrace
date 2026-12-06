@@ -1,6 +1,7 @@
 """Uncertainty and significance for per-query metrics.
 
-- ``mean_ci``: percentile bootstrap 95% interval of a mean (resampling queries).
+- ``mean_ci``: percentile bootstrap 95% interval of a mean (resampling queries);
+  ``mean_cis`` does the same for many metrics on the same queries in one pass.
 - ``paired_diff_ci``: the same for the mean difference between two runs on the same
   queries, resampling query *pairs*, so per-query difficulty cancels out.
 - ``mcnemar_exact``: two-sided exact McNemar test for paired pass/fail outcomes. It is a
@@ -10,7 +11,7 @@ Resampling uses a fixed seed, so a rerun reports the identical interval.
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,29 +37,60 @@ class Estimate:
 
 
 def _bootstrap_means(values: np.ndarray, n_resamples: int, seed: int) -> np.ndarray:
+    """Bootstrap means of each column of ``values`` (queries x metrics).
+
+    Each resample draws query indices and applies them as per-query counts, so every column
+    shares the same resamples and the gather is one matrix product per batch.
+    """
     rng = np.random.default_rng(seed)
-    n = len(values)
-    means = np.empty(n_resamples)
+    n = values.shape[0]
+    means = np.empty((n_resamples, values.shape[1]))
     for start in range(0, n_resamples, _CHUNK):
         size = min(_CHUNK, n_resamples - start)
         idx = rng.integers(0, n, size=(size, n))
-        means[start : start + size] = values[idx].mean(axis=1)
+        flat = (idx + n * np.arange(size)[:, None]).ravel()
+        counts = np.bincount(flat, minlength=size * n).reshape(size, n)
+        means[start : start + size] = counts @ values / n
     return means
 
 
-def _estimate(values: np.ndarray, n_resamples: int, alpha: float, seed: int) -> Estimate:
-    if len(values) == 0:
+def _estimates(values: np.ndarray, n_resamples: int, alpha: float, seed: int) -> list[Estimate]:
+    n = values.shape[0]
+    if n == 0:
         raise ValueError("cannot estimate a mean from zero values")
     means = _bootstrap_means(values, n_resamples, seed)
-    low, high = np.quantile(means, [alpha / 2, 1 - alpha / 2])
-    return Estimate(float(values.mean()), float(low), float(high), len(values))
+    lows, highs = np.quantile(means, [alpha / 2, 1 - alpha / 2], axis=0)
+    centres = values.mean(axis=0)
+    return [
+        Estimate(float(c), float(lo), float(hi), n)
+        for c, lo, hi in zip(centres, lows, highs, strict=True)
+    ]
 
 
 def mean_ci(
     values: Sequence[float], n_resamples: int = N_RESAMPLES, alpha: float = ALPHA, seed: int = SEED
 ) -> Estimate:
     """Mean of ``values`` with a percentile bootstrap ``1 - alpha`` interval."""
-    return _estimate(np.asarray(values, dtype=float), n_resamples, alpha, seed)
+    column = np.asarray(values, dtype=float).reshape(-1, 1)
+    return _estimates(column, n_resamples, alpha, seed)[0]
+
+
+def mean_cis(
+    columns: Mapping[str, Sequence[float]],
+    n_resamples: int = N_RESAMPLES,
+    alpha: float = ALPHA,
+    seed: int = SEED,
+) -> dict[str, Estimate]:
+    """``mean_ci`` for several metrics measured on the same queries, in one pass.
+
+    The resampled queries are those ``mean_ci`` would draw for each column on its own (same
+    seed, same length), so the intervals agree with it up to float rounding.
+    """
+    if not columns:
+        return {}
+    names = list(columns)
+    matrix = np.column_stack([np.asarray(columns[name], dtype=float) for name in names])
+    return dict(zip(names, _estimates(matrix, n_resamples, alpha, seed), strict=True))
 
 
 def paired_diff_ci(
@@ -71,9 +103,8 @@ def paired_diff_ci(
     """Mean of ``b - a`` over paired queries, with a paired bootstrap interval."""
     if len(a) != len(b):
         raise ValueError("paired samples must have equal length")
-    return _estimate(
-        np.asarray(b, dtype=float) - np.asarray(a, dtype=float), n_resamples, alpha, seed
-    )
+    diff = (np.asarray(b, dtype=float) - np.asarray(a, dtype=float)).reshape(-1, 1)
+    return _estimates(diff, n_resamples, alpha, seed)[0]
 
 
 @dataclass(frozen=True)

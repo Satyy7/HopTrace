@@ -36,7 +36,7 @@ from app.eval.answers import AnswerScore, Verdict, score_answer, summarize
 from app.eval.config import RunConfig
 from app.eval.pipelines import Pipeline, QueryOutput
 from app.eval.retrieval import query_metrics
-from app.eval.stats import mean_ci
+from app.eval.stats import mean_ci, mean_cis
 
 _PACKAGES = ("pydantic", "openai", "fastembed", "tokenizers")
 
@@ -106,8 +106,8 @@ def score_row(
 
 
 def _estimates(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    keys = rows[0]["retrieval"].keys()
-    return {k: mean_ci([r["retrieval"][k] for r in rows]).as_dict() for k in keys}
+    columns = {k: [r["retrieval"][k] for r in rows] for k in rows[0]["retrieval"]}
+    return {k: estimate.as_dict() for k, estimate in mean_cis(columns).items()}
 
 
 def _answer_block(rows: list[dict[str, Any]]) -> dict[str, Any]:

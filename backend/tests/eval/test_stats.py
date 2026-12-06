@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.stats import binomtest
 
-from app.eval.stats import Estimate, mcnemar_exact, mean_ci, paired_diff_ci
+from app.eval.stats import Estimate, mcnemar_exact, mean_ci, mean_cis, paired_diff_ci
 
 
 def test_mcnemar_by_hand() -> None:
@@ -46,6 +46,22 @@ def test_mean_ci_is_deterministic_and_brackets_the_mean() -> None:
 def test_constant_values_have_degenerate_interval() -> None:
     assert mean_ci([1.0, 1.0, 1.0]) == Estimate(1.0, 1.0, 1.0, 3)
     assert mean_ci([1.0]).as_dict() == {"mean": 1.0, "ci95": [1.0, 1.0], "n": 1}
+
+
+def test_mean_cis_matches_mean_ci_per_column() -> None:
+    rng = random.Random(1)
+    columns = {
+        "binary": [float(rng.random() < 0.3) for _ in range(250)],
+        "graded": [rng.random() for _ in range(250)],
+    }
+    together = mean_cis(columns)
+    assert list(together) == ["binary", "graded"]
+    assert together["binary"] == mean_ci(columns["binary"])
+    alone = mean_ci(columns["graded"])
+    assert together["graded"].mean == pytest.approx(alone.mean, abs=1e-12)
+    assert together["graded"].low == pytest.approx(alone.low, abs=1e-12)
+    assert together["graded"].high == pytest.approx(alone.high, abs=1e-12)
+    assert mean_cis({}) == {}
 
 
 def test_paired_difference_cancels_shared_difficulty() -> None:
