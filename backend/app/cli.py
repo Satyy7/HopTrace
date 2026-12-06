@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx2
 import truststore
@@ -31,6 +31,7 @@ from app.data.splits import (
     write_splits,
 )
 from app.data.stats import dataset_stats, sample_queries
+from app.eval.compare import IncomparableRunsError, RunNotFoundError, compare_runs, find_run
 from app.eval.config import load_config
 from app.eval.pipelines import build_pipeline
 from app.eval.runner import DatasetMismatchError, load_run_inputs, run_eval
@@ -48,6 +49,8 @@ from app.retrieval.local import LocalEmbedder, LocalReranker
 Status = Literal["OK", "WARN", "FAIL"]
 _EXPECTED_ERRORS = (
     BudgetError,
+    IncomparableRunsError,
+    RunNotFoundError,
     ChecksumError,
     ChunksetNotFoundError,
     DatasetMismatchError,
@@ -297,6 +300,11 @@ def _data_split(_: argparse.Namespace) -> int:
     return 0
 
 
+def _with_ci(estimate: dict[str, Any]) -> str:
+    low, high = estimate["ci95"]
+    return f"{estimate['mean']:.3f} [{low:.3f}, {high:.3f}]"
+
+
 def _eval(args: argparse.Namespace) -> int:
     settings = get_settings()
     config_path = Path(args.config)
@@ -317,17 +325,47 @@ def _eval(args: argparse.Namespace) -> int:
     )
     if retrieval["overall"]:
         overall = retrieval["overall"]
-        print(
-            f"  doc_complete@10 {overall['doc_complete@10']:.3f} | "
-            f"doc_recall@10 {overall['doc_recall@10']:.3f} | "
-            f"chunk_complete@10 {overall['chunk_complete@10']:.3f} | "
-            f"doc_mrr {overall['doc_mrr']:.3f}"
-        )
+        for key in ("doc_complete@10", "doc_recall@10", "chunk_complete@10", "doc_mrr"):
+            print(f"  {key:17} {_with_ci(overall[key])}")
         for name, values in retrieval["by_type"].items():
-            print(f"  {name:17} n={values['n']:4}  doc_complete@10 {values['doc_complete@10']:.3f}")
+            headline = _with_ci(values["doc_complete@10"])
+            print(f"  {name:17} n={values['n']:4}  doc_complete@10 {headline}")
     print(f"  cost ${metrics['cost_usd']:.6f}")
     print(f"run_id {run_id} -> {run_dir}")
     return 1 if metrics["errors"] else 0
+
+
+def _diff_line(name: str, entry: dict[str, Any]) -> str:
+    low, high = entry["diff_ci95"]
+    line = (
+        f"  {name:17} {entry['a']:.3f} -> {entry['b']:.3f}  "
+        f"diff {entry['diff']:+.3f} [{low:+.3f}, {high:+.3f}]"
+    )
+    if "mcnemar_p" in entry:
+        # Below ~1e-308 the exact p-value underflows to 0.0; never print it as "0".
+        p_value = f"{entry['mcnemar_p']:.3g}" if entry["mcnemar_p"] > 0 else "<1e-300"
+        line += f"  McNemar p={p_value} ({entry['only_a']} vs {entry['only_b']})"
+    return line
+
+
+def _compare(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    result = compare_runs(
+        find_run(settings.runs_dir, args.run_a), find_run(settings.runs_dir, args.run_b)
+    )
+    print(
+        f"{result['b']} vs {result['a']} on {result['split']}: {result['queries']} queries, "
+        f"{result['excluded_errors']} excluded for errors"
+    )
+    for name, entry in (result["retrieval"] or {}).items():
+        print(_diff_line(name, entry))
+    for name, entry in (result["retrieval_by_type"] or {}).items():
+        print(_diff_line(name, entry))
+    if result["answers"]:
+        print(_diff_line("answer correct", result["answers"]))
+    run_id, path = write_run_artifact(settings.runs_dir, "compare", "compare", result)
+    print(f"run_id {run_id} -> {path}")
+    return 0
 
 
 def _doctor(_: argparse.Namespace) -> int:
@@ -381,6 +419,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="query split (test is refused unless HOPTRACE_ALLOW_TEST_SPLIT=1)",
     )
     run.set_defaults(func=_eval)
+    compare = sub.add_parser("compare", help="paired comparison of two eval runs (b vs a)")
+    compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")
+    compare.add_argument("run_b", help="candidate run_id")
+    compare.set_defaults(func=_compare)
     return parser
 
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from app.cli import main, run_checks
+from app.cli import _diff_line, main, run_checks
 from app.config import Settings
 from app.data.splits import make_splits
 from app.gateway.pricing import Price, PriceSnapshot
@@ -296,3 +296,48 @@ def test_eval_end_to_end_on_toy_data(
     corpus.write_text(corpus.read_text("utf-8") + " ", encoding="utf-8")
     assert main(["eval", str(config), "--split", "dev"]) == 2
     assert "raw dataset differs" in capsys.readouterr().err
+
+
+def test_compare_two_toy_runs(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    for kind in ("oracle", "random"):
+        (tmp_path / f"{kind}.toml").write_text(
+            f'name = "{kind}"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "{kind}"\n',
+            encoding="utf-8",
+        )
+        assert main(["eval", str(tmp_path / f"{kind}.toml"), "--split", "dev"]) == 0
+    oracle, random_run = sorted(p.name for p in (tmp_path / "runs" / "eval").iterdir())
+    capsys.readouterr()
+    assert main(["compare", random_run, oracle]) == 0
+    out = capsys.readouterr().out
+    assert f"{oracle} vs {random_run} on dev: 4 queries" in out
+    assert "doc_complete@10" in out and "McNemar p=" in out
+    assert len(list((tmp_path / "runs" / "compare").glob("compare-*.json"))) == 1
+    assert main(["compare", random_run, "missing-run"]) == 2
+    assert "no eval run 'missing-run'" in capsys.readouterr().err
+
+
+def test_diff_line_never_prints_an_underflowed_p_value_as_zero() -> None:
+    entry = {"a": 0.0, "b": 1.0, "diff": 1.0, "diff_ci95": [1.0, 1.0], "mcnemar_p": 0.0}
+    line = _diff_line("doc_complete@10", entry | {"only_a": 0, "only_b": 1578})
+    assert "McNemar p=<1e-300 (0 vs 1578)" in line
+    assert "p=0 " not in line

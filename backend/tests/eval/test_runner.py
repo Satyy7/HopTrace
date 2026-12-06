@@ -86,9 +86,11 @@ def test_aggregate_means_by_type_and_answers(toy: tuple) -> None:
     metrics = aggregate(rows)
     assert (metrics["queries"], metrics["errors"]) == (5, 1)
     assert metrics["retrieval"]["n"] == 3
-    assert metrics["retrieval"]["by_type"]["temporal_query"]["chunk_complete@10"] == 1.0
-    assert metrics["retrieval"]["overall"]["doc_complete@10"] == 1.0
+    temporal = metrics["retrieval"]["by_type"]["temporal_query"]
+    assert temporal["chunk_complete@10"] == {"mean": 1.0, "ci95": [1.0, 1.0], "n": 1}
+    assert metrics["retrieval"]["overall"]["doc_complete@10"]["mean"] == 1.0
     assert metrics["answers"]["accuracy_lower"] == 1.0
+    assert metrics["answers"]["accuracy_lower_ci95"] == [1.0, 1.0]
     assert metrics["answers"]["abstention_recall"] == 1.0
     assert metrics["latency_ms"]["p50"] == 1.5
 

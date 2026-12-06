@@ -6,7 +6,8 @@
   git commit (and whether the tree was dirty), package versions, status;
 - ``results.jsonl``: one row per query with the ranking, metrics, answer verdict, cost,
   latency and any error;
-- ``metrics.json``: means overall and per query type, answer summary, cost and latency.
+- ``metrics.json``: per metric ``{mean, ci95, n}`` overall and per query type (bootstrap 95%
+  intervals), answer summary with accuracy intervals, cost and latency.
 
 A query whose pipeline call raises is recorded with its error, excluded from the metrics,
 and counted; the run's status is then ``partial``.
@@ -35,6 +36,7 @@ from app.eval.answers import AnswerScore, Verdict, score_answer, summarize
 from app.eval.config import RunConfig
 from app.eval.pipelines import Pipeline, QueryOutput
 from app.eval.retrieval import query_metrics
+from app.eval.stats import mean_ci
 
 _PACKAGES = ("pydantic", "openai", "fastembed", "tokenizers")
 
@@ -103,9 +105,21 @@ def score_row(
     return row
 
 
-def _means(rows: list[dict[str, Any]]) -> dict[str, float]:
+def _estimates(rows: list[dict[str, Any]]) -> dict[str, Any]:
     keys = rows[0]["retrieval"].keys()
-    return {k: statistics.fmean(r["retrieval"][k] for r in rows) for k in keys}
+    return {k: mean_ci([r["retrieval"][k] for r in rows]).as_dict() for k in keys}
+
+
+def _answer_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    scores = [(QueryType(r["question_type"]), _score(r["answer_score"])) for r in rows]
+    summary = summarize(scores)
+    answerable = [s.verdict for t, s in scores if t is not QueryType.NULL]
+    if answerable:
+        lower = [v is Verdict.CORRECT for v in answerable]
+        upper = [v in (Verdict.CORRECT, Verdict.JUDGE) for v in answerable]
+        summary["accuracy_lower_ci95"] = mean_ci(lower).as_dict()["ci95"]
+        summary["accuracy_upper_ci95"] = mean_ci(upper).as_dict()["ci95"]
+    return summary
 
 
 def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -122,14 +136,10 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "errors": len(rows) - len(ok),
         "retrieval": {
             "n": len(with_retrieval),
-            "overall": _means(with_retrieval) if with_retrieval else None,
-            "by_type": {t: {"n": len(rs), **_means(rs)} for t, rs in sorted(by_type.items())},
+            "overall": _estimates(with_retrieval) if with_retrieval else None,
+            "by_type": {t: {"n": len(rs), **_estimates(rs)} for t, rs in sorted(by_type.items())},
         },
-        "answers": summarize(
-            [(QueryType(r["question_type"]), _score(r["answer_score"])) for r in answered]
-        )
-        if answered
-        else None,
+        "answers": _answer_block(answered) if answered else None,
         "cost_usd": sum(r["cost_usd"] for r in rows),
         "latency_ms": {
             "p50": statistics.median(latencies) if latencies else None,
