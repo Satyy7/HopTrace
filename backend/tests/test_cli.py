@@ -1,0 +1,93 @@
+from pathlib import Path
+
+import pytest
+
+from app.cli import main, run_checks
+from app.config import Settings
+from app.gateway.pricing import Price, PriceSnapshot
+from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER
+
+
+@pytest.fixture(autouse=True)
+def _stub_qdrant(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The probe itself is tested in test_qdrant_probe.py; here we never touch a real server.
+    monkeypatch.setattr("app.cli.probe_qdrant", lambda url: ("OK", f"Qdrant stub at {url}"))
+
+
+@pytest.fixture
+def models_dir(tmp_path: Path) -> Path:
+    for repo_id in (LOCAL_EMBEDDER, LOCAL_RERANKER):
+        model_root = tmp_path / f"models--{repo_id.replace('/', '--')}"
+        (model_root / "refs").mkdir(parents=True)
+        (model_root / "refs" / "main").write_text("deadbeef", encoding="utf-8")
+        (model_root / "snapshots" / "deadbeef").mkdir(parents=True)
+    return tmp_path
+
+
+def _settings(**values: object) -> Settings:
+    # _env_file=None isolates tests from the developer's real .env file.
+    return Settings(_env_file=None, **values)
+
+
+def test_checks_pass_with_models_and_keys(models_dir: Path) -> None:
+    settings = _settings(
+        HOPTRACE_MODELS_DIR=models_dir,
+        OPENROUTER_API_KEY="sk-test",
+        LANGSMITH_API_KEY="ls-test",
+    )
+    statuses = [status for status, _ in run_checks(settings)]
+    assert statuses == ["OK"] * 6
+
+
+def test_missing_keys_warn_but_do_not_fail(models_dir: Path) -> None:
+    checks = run_checks(_settings(HOPTRACE_MODELS_DIR=models_dir))
+    assert ("WARN", "OPENROUTER_API_KEY not set") in checks
+    assert ("WARN", "LANGSMITH_API_KEY not set") in checks
+    assert not any(status == "FAIL" for status, _ in checks)
+
+
+def test_missing_models_dir_fails() -> None:
+    checks = run_checks(_settings())
+    assert ("FAIL", "HOPTRACE_MODELS_DIR is not set") in checks
+
+
+def test_models_dir_without_models_fails(tmp_path: Path) -> None:
+    checks = run_checks(_settings(HOPTRACE_MODELS_DIR=tmp_path))
+    failures = [message for status, message in checks if status == "FAIL"]
+    assert len(failures) == 2
+    assert all("no refs/main" in message for message in failures)
+
+
+def test_secret_values_never_printed(
+    models_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(HOPTRACE_MODELS_DIR=models_dir, OPENROUTER_API_KEY="sk-SECRET-VALUE")
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    assert main(["doctor"]) == 0
+    assert "sk-SECRET-VALUE" not in capsys.readouterr().out
+
+
+def test_spend_reports_every_category(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=tmp_path))
+    assert main(["spend"]) == 0
+    out = capsys.readouterr().out
+    assert "generation  $0.000000 / $3.00" in out
+    assert "/ $9.50 hard stop" in out
+
+
+def test_prices_saves_snapshot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = PriceSnapshot("2026-12-06T00:00:00+00:00", {"m/x": Price(1e-8, 2e-8, 0.0, "p")})
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=tmp_path))
+    monkeypatch.setattr("app.cli.fetch_snapshot", lambda *args: snapshot)
+    assert main(["prices"]) == 0
+    assert PriceSnapshot.load_latest(tmp_path / "gateway" / "prices") == snapshot
+    assert "m/x" in capsys.readouterr().out
+
+
+def test_doctor_exit_code_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
+    assert main(["doctor"]) == 1

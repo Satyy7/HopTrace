@@ -1,0 +1,256 @@
+"""The single gateway for every paid OpenRouter call."""
+
+import asyncio
+import ssl
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import httpx2
+import truststore
+from openai import AsyncOpenAI
+
+from app.config import Settings
+from app.gateway.budget import BudgetGuard, Category
+from app.gateway.cache import ResponseCache, request_key
+from app.gateway.ledger import CostSource, Ledger, LedgerEntry
+from app.gateway.pricing import PreflightReport, PriceSnapshot, estimate_cost, preflight
+
+RUN_APPROVAL_THRESHOLD_USD = 0.25
+_CHAT_SDK_KEYS = frozenset(
+    {"model", "messages", "max_tokens", "temperature", "seed", "response_format"}
+)
+_EMBED_SDK_KEYS = frozenset({"model", "input", "encoding_format"})
+
+
+class GatewayError(RuntimeError):
+    """A call completed (and was billed) but violated a gateway invariant."""
+
+
+class ProviderMismatchError(GatewayError):
+    """OpenRouter served the call from a provider other than the pinned one."""
+
+
+class ReasoningNotDisabledError(GatewayError):
+    """Reasoning tokens were billed although reasoning was disabled."""
+
+
+class RunApprovalRequiredError(RuntimeError):
+    """A planned run's estimate exceeds $0.25 and no sufficient ``approved_usd`` was given."""
+
+
+@dataclass(frozen=True)
+class CallResult:
+    """A raw response plus what it cost."""
+
+    response: dict[str, Any]
+    cost_usd: float
+    cache_hit: bool
+    latency_ms: float | None
+
+    @property
+    def text(self) -> str:
+        """Return the first chat choice's content."""
+        return self.response["choices"][0]["message"]["content"] or ""
+
+    @property
+    def vectors(self) -> list[list[float]]:
+        """Return embedding vectors in input order."""
+        return [d["embedding"] for d in sorted(self.response["data"], key=lambda d: d["index"])]
+
+
+def make_http_client() -> httpx2.AsyncClient:
+    """Return an HTTP client that trusts the OS certificate store (TLS-inspecting proxies)."""
+    return httpx2.AsyncClient(verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+
+
+def provider_matches(pinned: str, reported: str) -> bool:
+    """Compare a pinned slug (``google-ai-studio``) with a reported name (``Google AI Studio``)."""
+
+    def norm(s: str) -> str:
+        return "".join(ch for ch in s.lower() if ch.isalnum())
+
+    return norm(pinned) == norm(reported)
+
+
+class Gateway:
+    """Cache, budget guard, concurrency limit, ledger and invariant checks around OpenRouter."""
+
+    def __init__(
+        self,
+        *,
+        client: AsyncOpenAI,
+        cache: ResponseCache,
+        ledger: Ledger,
+        guard: BudgetGuard,
+        prices: PriceSnapshot,
+        concurrency: int = 8,
+        run_id: str | None = None,
+    ) -> None:
+        """Wire the gateway; ``concurrency`` is the maximum number of calls in flight."""
+        if not 1 <= concurrency <= 10:
+            raise ValueError("concurrency must be between 1 and 10")
+        self._client, self._cache, self._ledger = client, cache, ledger
+        self._guard, self._prices, self._run_id = guard, prices, run_id
+        self._semaphore = asyncio.Semaphore(concurrency)
+        self._reserved = dict.fromkeys(Category, 0.0)
+
+    async def __aenter__(self) -> "Gateway":
+        """Use as ``async with build_gateway(settings) as gw:`` so resources are released."""
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Close the HTTP client and both databases."""
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the HTTP client, the cache and the ledger."""
+        await self._client.close()
+        self._cache.close()
+        self._ledger.close()
+
+    def preflight(
+        self,
+        category: Category,
+        bodies: Iterable[Mapping[str, Any]],
+        approved_usd: float | None = None,
+    ) -> PreflightReport:
+        """Estimate a planned run and refuse it if it needs approval or breaks the budget."""
+        report = preflight(bodies, self._cache, self._prices)
+        over_threshold = report.estimate_usd > RUN_APPROVAL_THRESHOLD_USD
+        if over_threshold and (approved_usd is None or report.estimate_usd > approved_usd):
+            raise RunApprovalRequiredError(
+                f"estimate ${report.estimate_usd:.4f} for {report.calls - report.cached_calls} "
+                f"uncached calls exceeds ${RUN_APPROVAL_THRESHOLD_USD:.2f}; "
+                "pass approved_usd to run it"
+            )
+        self._guard.check(category, report.estimate_usd, self._ledger.spent_by_category())
+        return report
+
+    async def chat(self, category: Category, body: Mapping[str, Any]) -> CallResult:
+        """Send a chat-completions body built by ``app.gateway.models.chat_body``."""
+        return await self._call(category, "chat", body)
+
+    async def embed(self, category: Category, body: Mapping[str, Any]) -> CallResult:
+        """Send an embeddings body built by ``app.gateway.models.embedding_body``."""
+        return await self._call(category, "embedding", body)
+
+    async def _call(
+        self, category: Category, kind: Literal["chat", "embedding"], body: Mapping[str, Any]
+    ) -> CallResult:
+        key = request_key(body)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._record(category, kind, body, key, cached, 0.0, "cache", None)
+            return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
+
+        estimate = estimate_cost(body, self._prices.price(body["model"]))
+        spent = self._ledger.spent_by_category()
+        # Count calls already in flight, so concurrent calls cannot jointly overshoot a cap.
+        self._guard.check(category, estimate, {c: spent[c] + self._reserved[c] for c in Category})
+        self._reserved[category] += estimate
+        try:
+            async with self._semaphore:
+                start = time.perf_counter()
+                response = await self._send(kind, body)
+                latency_ms = (time.perf_counter() - start) * 1000
+        finally:
+            self._reserved[category] -= estimate
+
+        cost, source = self._cost(body, response)
+        self._record(category, kind, body, key, response, cost, source, latency_ms)
+        self._verify(body, response)  # after recording: a violating call was still billed
+        self._cache.put(key, body["model"], response)
+        return CallResult(response, cost, cache_hit=False, latency_ms=latency_ms)
+
+    async def _send(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        sdk_keys = _CHAT_SDK_KEYS if kind == "chat" else _EMBED_SDK_KEYS
+        sdk_args = {k: v for k, v in body.items() if k in sdk_keys}
+        extra = {k: v for k, v in body.items() if k not in sdk_keys}
+        if kind == "chat":
+            resp = await self._client.chat.completions.create(**sdk_args, extra_body=extra)
+        else:
+            resp = await self._client.embeddings.create(**sdk_args, extra_body=extra)
+        return resp.model_dump(mode="json")
+
+    def _cost(
+        self, body: Mapping[str, Any], response: Mapping[str, Any]
+    ) -> tuple[float, CostSource]:
+        usage = response.get("usage") or {}
+        if usage.get("cost") is not None:
+            return float(usage["cost"]), "reported"
+        price = self._prices.price(body["model"])
+        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        return prompt * price.prompt + completion * price.completion + price.request, "computed"
+
+    @staticmethod
+    def _verify(body: Mapping[str, Any], response: Mapping[str, Any]) -> None:
+        pinned = body["provider"]["only"][0]
+        reported = response.get("provider")
+        if reported and not provider_matches(pinned, reported):
+            raise ProviderMismatchError(f"pinned {pinned!r} but served by {reported!r}")
+        details = (response.get("usage") or {}).get("completion_tokens_details") or {}
+        if (details.get("reasoning_tokens") or 0) > 0 and "reasoning" in body:
+            raise ReasoningNotDisabledError(
+                f"{details['reasoning_tokens']} reasoning tokens billed"
+            )
+
+    def _record(
+        self,
+        category: Category,
+        kind: Literal["chat", "embedding"],
+        body: Mapping[str, Any],
+        key: str,
+        response: Mapping[str, Any],
+        cost: float,
+        source: CostSource,
+        latency_ms: float | None,
+    ) -> None:
+        usage = response.get("usage") or {}
+        details = usage.get("completion_tokens_details") or {}
+        self._ledger.record(
+            LedgerEntry(
+                category=category,
+                kind=kind,
+                model=body["model"],
+                request_hash=key,
+                cost_usd=cost,
+                cost_source=source,
+                cache_hit=source == "cache",
+                provider=response.get("provider"),
+                run_id=self._run_id,
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                reasoning_tokens=details.get("reasoning_tokens"),
+                latency_ms=latency_ms,
+                generation_id=response.get("id"),
+            )
+        )
+
+
+def build_gateway(settings: Settings, run_id: str | None = None) -> Gateway:
+    """Create a gateway from settings, using the latest saved price snapshot."""
+    if settings.openrouter_api_key is None:
+        raise RuntimeError("OPENROUTER_API_KEY is not set")
+    gateway_dir = settings.data_dir / "gateway"
+    approvals = frozenset(
+        Category(c.strip()) for c in settings.cap_approvals.split(",") if c.strip()
+    )
+    prices = PriceSnapshot.load_latest(gateway_dir / "prices")  # fail before opening anything
+    client = AsyncOpenAI(
+        api_key=settings.openrouter_api_key.get_secret_value(),
+        base_url=settings.openrouter_base_url,
+        max_retries=5,
+        timeout=60.0,
+        http_client=make_http_client(),
+    )
+    return Gateway(
+        client=client,
+        cache=ResponseCache(gateway_dir / "cache.sqlite"),
+        ledger=Ledger(gateway_dir / "ledger.sqlite"),
+        guard=BudgetGuard(approved_past_warning=approvals),
+        prices=prices,
+        concurrency=settings.concurrency,
+        run_id=run_id,
+    )

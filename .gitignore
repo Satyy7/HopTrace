@@ -1,0 +1,40 @@
+# Secrets
+.env
+
+# Working notes; only the results write-up in docs/ is published.
+CLAUDE.md
+.claude/
+docs/*
+!docs/RESULTS.md
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Data: everything ignored except split hash files (they prove the split is unchanged)
+data/**
+!data/**/
+!data/splits/*.sha256
+!data/splits/.gitkeep
+
+# Run artifacts (aggregates worth keeping are exported to results/)
+runs/
+
+# Model weights, if any end up in the repo
+models/
+*.onnx
+
+# Frontend
+node_modules/
+.next/
+frontend/out/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/

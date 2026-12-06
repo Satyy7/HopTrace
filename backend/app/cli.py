@@ -1,0 +1,128 @@
+"""The ``hoptrace`` command-line entry point (run with ``uv run hoptrace ...``)."""
+
+import argparse
+import json
+import ssl
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from typing import Literal
+
+import httpx2
+import truststore
+
+from app.config import Settings, get_settings
+from app.gateway.budget import CAPS_USD, HARD_STOP_USD
+from app.gateway.ledger import Ledger
+from app.gateway.models import APPROVED
+from app.gateway.pricing import fetch_snapshot
+from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
+
+Status = Literal["OK", "WARN", "FAIL"]
+
+
+def probe_qdrant(url: str, timeout: float = 3.0) -> tuple[Status, str]:
+    """Check that Qdrant at ``url`` is ready and report its server version."""
+    base = url.rstrip("/")
+    try:
+        # urlopen raises HTTPError for any non-2xx status, so reaching the next line means ready.
+        urllib.request.urlopen(f"{base}/readyz", timeout=timeout).close()
+        with urllib.request.urlopen(f"{base}/", timeout=timeout) as info:
+            version = json.load(info).get("version", "unknown")
+    except urllib.error.HTTPError as exc:
+        return "FAIL", f"Qdrant at {base} not ready (HTTP {exc.code})"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return "FAIL", f"Qdrant unreachable at {base} ({exc}); run: docker compose up -d"
+    return "OK", f"Qdrant {version} ready at {base}"
+
+
+def run_checks(settings: Settings) -> list[tuple[Status, str]]:
+    """Check the local environment and return ``(status, message)`` pairs.
+
+    FAIL means work cannot proceed; WARN means a later step will need it.
+    Secret values are never printed, only whether they are set.
+    """
+    checks: list[tuple[Status, str]] = []
+
+    version = ".".join(map(str, sys.version_info[:3]))
+    checks.append(("OK" if sys.version_info[:2] == (3, 13) else "FAIL", f"Python {version}"))
+
+    if settings.models_dir is None:
+        checks.append(("FAIL", "HOPTRACE_MODELS_DIR is not set"))
+    else:
+        for repo_id in (LOCAL_EMBEDDER, LOCAL_RERANKER):
+            try:
+                snapshot = resolve_snapshot(settings.models_dir, repo_id)
+                checks.append(("OK", f"{repo_id} -> {snapshot}"))
+            except FileNotFoundError as exc:
+                checks.append(("FAIL", str(exc)))
+
+    checks.append(probe_qdrant(settings.qdrant_url))
+
+    for name, value in (
+        ("OPENROUTER_API_KEY", settings.openrouter_api_key),
+        ("LANGSMITH_API_KEY", settings.langsmith_api_key),
+    ):
+        is_set = value is not None and bool(value.get_secret_value())
+        checks.append(("OK" if is_set else "WARN", f"{name} {'set' if is_set else 'not set'}"))
+
+    return checks
+
+
+def _prices(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with httpx2.Client(verify=context, timeout=30.0) as client:
+        snapshot = fetch_snapshot(APPROVED, client, settings.openrouter_base_url)
+    path = snapshot.save(settings.data_dir / "gateway" / "prices")
+    for model, price in snapshot.prices.items():
+        print(
+            f"{model:34} {price.endpoint_tag:18} in ${price.prompt * 1e6:.4f}/M "
+            f"out ${price.completion * 1e6:.4f}/M"
+        )
+    print(f"saved {path}")
+    return 0
+
+
+def _spend(_: argparse.Namespace) -> int:
+    ledger = Ledger(get_settings().data_dir / "gateway" / "ledger.sqlite")
+    spent = ledger.spent_by_category()
+    ledger.close()
+    for category, cap in CAPS_USD.items():
+        print(f"{category:11} ${spent[category]:.6f} / ${cap:.2f}  ({spent[category] / cap:6.1%})")
+    total = sum(spent.values())
+    print(
+        f"{'total':11} ${total:.6f} / ${HARD_STOP_USD:.2f} hard stop ({total / HARD_STOP_USD:6.1%})"
+    )
+    return 0
+
+
+def _doctor(_: argparse.Namespace) -> int:
+    checks = run_checks(get_settings())
+    for status, message in checks:
+        print(f"[{status:<4}] {message}")
+    return 1 if any(status == "FAIL" for status, _ in checks) else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level argument parser with all subcommands."""
+    parser = argparse.ArgumentParser(prog="hoptrace", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    doctor = sub.add_parser("doctor", help="check Python, local models, Qdrant and API keys")
+    doctor.set_defaults(func=_doctor)
+    prices = sub.add_parser("prices", help="save a snapshot of pinned-provider prices (free)")
+    prices.set_defaults(func=_prices)
+    spend = sub.add_parser("spend", help="show ledger spend by category vs cap")
+    spend.set_defaults(func=_spend)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse ``argv`` and run the chosen subcommand; return the exit code."""
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
