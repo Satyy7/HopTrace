@@ -5,6 +5,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
 
 from app.data.download import CORPUS_FILE, QUERIES_FILE
 
@@ -119,3 +122,13 @@ def make_raw(tmp_path: Path) -> Callable[[Mutator | None], Path]:
 @pytest.fixture
 def toy_raw(make_raw: Callable[[Mutator | None], Path]) -> Path:
     return make_raw(None)
+
+
+@pytest.fixture
+def word_tokenizer_file(tmp_path: Path) -> Path:
+    """A tiny tokenizer.json with one token per word or punctuation mark."""
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    path = tmp_path / "tokenizer.json"
+    tokenizer.save(str(path))
+    return path

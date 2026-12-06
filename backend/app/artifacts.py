@@ -23,18 +23,27 @@ def write_run_artifact(
 ) -> tuple[str, Path]:
     """Write ``payload`` to ``runs/<kind>/<run_id>.json`` with run ID, timestamp and git SHA.
 
-    The run ID is ``<prefix>-<UTC timestamp>``; an existing artifact is never overwritten.
+    The run ID is ``<prefix>-<UTC timestamp>``, with ``-2``, ``-3``... appended when that
+    second is already taken. An existing artifact is never overwritten.
     """
     now = datetime.now(UTC)
-    run_id = f"{prefix}-{now:%Y%m%dT%H%M%SZ}"
-    path = runs_dir / kind / f"{run_id}.json"
-    artifact = {
-        "run_id": run_id,
-        "timestamp": now.isoformat(timespec="seconds"),
-        "git_sha": git_sha(),
-        **payload,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as handle:
-        json.dump(artifact, handle, indent=2, ensure_ascii=False)
-    return run_id, path
+    base = f"{prefix}-{now:%Y%m%dT%H%M%SZ}"
+    folder = runs_dir / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    sha = git_sha()
+    for attempt in range(1, 1000):
+        run_id = base if attempt == 1 else f"{base}-{attempt}"
+        path = folder / f"{run_id}.json"
+        try:
+            handle = path.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        artifact = {
+            "run_id": run_id,
+            "timestamp": now.isoformat(timespec="seconds"),
+            "git_sha": sha,
+        }
+        with handle:
+            json.dump(artifact | payload, handle, indent=2, ensure_ascii=False)
+        return run_id, path
+    raise FileExistsError(f"no free run ID for {base} in {folder}")

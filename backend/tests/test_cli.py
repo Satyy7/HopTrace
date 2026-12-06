@@ -1,10 +1,12 @@
 import json
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from app.cli import main, run_checks
 from app.config import Settings
+from app.data.splits import SplitIntegrityError, make_splits
 from app.gateway.pricing import Price, PriceSnapshot
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER
 
@@ -182,3 +184,65 @@ def test_data_download_prints_each_file(
     monkeypatch.setattr("app.cli.download.fetch", lambda client, raw_dir: [f"to {raw_dir.name}"])
     assert main(["data", "download"]) == 0
     assert capsys.readouterr().out.strip() == "to multihop-rag"
+
+
+def test_data_chunk_builds_once_and_writes_artifacts(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=data_dir / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    assert main(["data", "chunk"]) == 0
+    assert " built at " in capsys.readouterr().out
+    assert main(["data", "chunk"]) == 0
+    assert "already present" in capsys.readouterr().out
+    artifacts = sorted((data_dir / "runs" / "data").glob("data-chunk-*.json"))
+    payload = json.loads(artifacts[0].read_text(encoding="utf-8"))
+    assert payload["built"] is True and payload["summary"]["facts"] == 7
+    assert payload["chunkset_id"].startswith("chunks-")
+
+
+def test_data_chunk_requires_models_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
+    assert main(["data", "chunk"]) == 1
+
+
+def test_data_split_writes_then_verifies(
+    toy_raw: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(HOPTRACE_DATA_DIR=data_dir, HOPTRACE_RUNS_DIR=data_dir / "runs")
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    # The toy dataset has 4 queries, too few for the real 30-query smoke subset.
+    monkeypatch.setattr("app.cli.make_splits", partial(make_splits, smoke_size=1))
+    assert main(["data", "split"]) == 0
+    assert "written" in capsys.readouterr().out
+    assert main(["data", "split"]) == 0
+    out = capsys.readouterr().out
+    assert "verified" in out and "written" not in out
+    assert sorted(p.name for p in (data_dir / "splits").glob("*.sha256")) == [
+        "dev.txt.sha256",
+        "smoke.txt.sha256",
+        "test.txt.sha256",
+    ]
+    [first, _] = sorted((data_dir / "runs" / "data").glob("data-split-*.json"))
+    assert json.loads(first.read_text(encoding="utf-8"))["sizes"]["smoke"] == 1
+
+
+def test_data_split_rejects_a_reload_mismatch(
+    toy_raw: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = toy_raw.parents[1]
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=data_dir))
+    monkeypatch.setattr("app.cli.make_splits", partial(make_splits, smoke_size=1))
+    monkeypatch.setattr("app.cli.load_split", lambda split, splits_dir: ["q-other"])
+    with pytest.raises(SplitIntegrityError, match="reloaded split differs"):
+        main(["data", "split"])

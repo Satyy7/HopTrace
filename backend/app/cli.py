@@ -17,7 +17,17 @@ import truststore
 from app.artifacts import write_run_artifact
 from app.config import Settings, get_settings
 from app.data import download
+from app.data.chunking import MAX_TOKENS, load_tokenizer, tokenizer_file
+from app.data.chunkset import build_chunkset, chunk_inputs
 from app.data.multihop import Query, load_dataset, validate
+from app.data.splits import (
+    Split,
+    SplitIntegrityError,
+    load_split,
+    make_splits,
+    type_counts,
+    write_splits,
+)
 from app.data.stats import dataset_stats, sample_queries
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD
 from app.gateway.client import build_gateway
@@ -225,6 +235,55 @@ def _data_validate(_: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+def _data_chunk(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    if settings.models_dir is None:
+        print("HOPTRACE_MODELS_DIR is not set (the chunker counts tokens with the local tokenizer)")
+        return 1
+    raw_dir = _raw_dir(settings)
+    file_sha256 = {f.name: download.sha256_file(raw_dir / f.name) for f in download.FILES}
+    tok_path = tokenizer_file(settings.models_dir)
+    inputs = chunk_inputs(file_sha256, download.sha256_file(tok_path), MAX_TOKENS)
+    set_id, path, built = build_chunkset(
+        load_dataset(raw_dir), load_tokenizer(tok_path), settings.data_dir / "processed", inputs
+    )
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    payload = {"chunkset_id": set_id, "built": built, **manifest}
+    run_id, artifact = write_run_artifact(settings.runs_dir, "data", "data-chunk", payload)
+    print(f"{set_id} {'built' if built else 'already present'} at {path}")
+    for key, value in manifest["summary"].items():
+        print(f"  {key}: {value}")
+    print(f"run_id {run_id} -> {artifact}")
+    return 0
+
+
+def _data_split(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    dataset = load_dataset(_raw_dir(settings))
+    splits_dir = settings.data_dir / "splits"
+    splits = make_splits(dataset.queries)
+    for line in write_splits(splits, splits_dir):
+        print(line)
+    for split in (Split.DEV, Split.SMOKE):  # round trip through the hash-checked loader
+        if load_split(split, splits_dir) != splits[split]:
+            raise SplitIntegrityError(f"{split}: reloaded split differs from the computed one")
+    counts = {str(s): type_counts(dataset.queries, qids) for s, qids in splits.items()}
+    for split, by_type in counts.items():
+        print(f"  {split:5} {by_type}")
+    payload = {
+        "splits_dir": str(splits_dir),
+        "sizes": {str(s): len(q) for s, q in splits.items()},
+        "type_counts": counts,
+        "sha256": {
+            str(s): (splits_dir / f"{s}.txt.sha256").read_text(encoding="utf-8").split()[0]
+            for s in splits
+        },
+    }
+    run_id, path = write_run_artifact(settings.runs_dir, "data", "data-split", payload)
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -259,6 +318,12 @@ def build_parser() -> argparse.ArgumentParser:
     data_sub.add_parser(
         "validate", help="check integrity, print stats and samples, write a run artifact"
     ).set_defaults(func=_data_validate)
+    data_sub.add_parser(
+        "chunk", help="build the content-hashed chunk set and gold mapping (if missing)"
+    ).set_defaults(func=_data_chunk)
+    data_sub.add_parser(
+        "split", help="write the dev/test/smoke splits and hashes (or verify existing ones)"
+    ).set_defaults(func=_data_split)
     return parser
 
 
