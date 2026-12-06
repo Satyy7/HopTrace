@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     langsmith_api_key: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("LANGSMITH_API_KEY")
     )
+    langsmith_project: str = Field(
+        default="hoptrace", validation_alias=AliasChoices("HOPTRACE_LANGSMITH_PROJECT")
+    )
     models_dir: Path | None = Field(
         default=None, validation_alias=AliasChoices("HOPTRACE_MODELS_DIR")
     )

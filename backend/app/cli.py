@@ -1,6 +1,7 @@
 """The ``hoptrace`` command-line entry point (run with ``uv run hoptrace ...``)."""
 
 import argparse
+import asyncio
 import json
 import ssl
 import sys
@@ -14,9 +15,12 @@ import truststore
 
 from app.config import Settings, get_settings
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD
+from app.gateway.client import build_gateway
 from app.gateway.ledger import Ledger
 from app.gateway.models import APPROVED
 from app.gateway.pricing import fetch_snapshot
+from app.gateway.smoke import run_smoke
+from app.gateway.tracing import build_tracer
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 
 Status = Literal["OK", "WARN", "FAIL"]
@@ -98,6 +102,22 @@ def _spend(_: argparse.Namespace) -> int:
     return 0
 
 
+def _smoke(args: argparse.Namespace) -> int:
+    settings = get_settings()
+
+    async def run() -> list[str]:
+        tracer = build_tracer(settings)
+        try:
+            async with build_gateway(settings, run_id="smoke") as gateway:
+                return await run_smoke(gateway, tracer, send=args.send)
+        finally:
+            tracer.close()
+
+    for line in asyncio.run(run()):
+        print(line)
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -115,6 +135,9 @@ def build_parser() -> argparse.ArgumentParser:
     prices.set_defaults(func=_prices)
     spend = sub.add_parser("spend", help="show ledger spend by category vs cap")
     spend.set_defaults(func=_spend)
+    smoke = sub.add_parser("smoke", help="pre-flight (and with --send, run) a tiny live check")
+    smoke.add_argument("--send", action="store_true", help="make the paid calls (~$0.000002)")
+    smoke.set_defaults(func=_smoke)
     return parser
 
 

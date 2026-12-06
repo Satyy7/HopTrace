@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import httpx2
 import truststore
+from langsmith.run_helpers import trace
 from openai import AsyncOpenAI
 
 from app.config import Settings
@@ -137,6 +138,28 @@ class Gateway:
         return await self._call(category, "embedding", body)
 
     async def _call(
+        self, category: Category, kind: Literal["chat", "embedding"], body: Mapping[str, Any]
+    ) -> CallResult:
+        # A child span of the current root trace; sends nothing when tracing is disabled.
+        with trace(
+            f"{kind}:{body['model']}",
+            run_type="llm" if kind == "chat" else "embedding",
+            inputs={"body": dict(body)},
+            metadata={"category": str(category)},
+        ) as span:
+            result = await self._execute(category, kind, body)
+            span.add_metadata(
+                {
+                    "cost_usd": result.cost_usd,
+                    "cache_hit": result.cache_hit,
+                    "latency_ms": result.latency_ms,
+                    "provider": result.response.get("provider"),
+                }
+            )
+            span.end(outputs=result.response)
+            return result
+
+    async def _execute(
         self, category: Category, kind: Literal["chat", "embedding"], body: Mapping[str, Any]
     ) -> CallResult:
         key = request_key(body)
