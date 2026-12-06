@@ -22,6 +22,8 @@ from app.gateway.pricing import fetch_snapshot
 from app.gateway.smoke import run_smoke
 from app.gateway.tracing import build_tracer
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
+from app.retrieval.bench import run_benchmark, write_artifact
+from app.retrieval.local import LocalEmbedder, LocalReranker
 
 Status = Literal["OK", "WARN", "FAIL"]
 
@@ -118,6 +120,42 @@ def _smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bench_local(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    if settings.models_dir is None:
+        print("HOPTRACE_MODELS_DIR is not set")
+        return 1
+    embedder = LocalEmbedder(settings.models_dir, threads=args.threads)
+    reranker = LocalReranker(settings.models_dir, threads=args.threads)
+    bench_settings = {
+        "threads": args.threads,
+        "n_chunks": args.chunks,
+        "n_pairs": args.pairs,
+        "repeats": args.repeats,
+        "batch_size": 32,
+        "embedder_snapshot": embedder.snapshot.name,
+        "reranker_snapshot": reranker.snapshot.name,
+    }
+    results = run_benchmark(
+        embedder, reranker, n_chunks=args.chunks, n_pairs=args.pairs, repeats=args.repeats
+    )
+    run_id, path = write_artifact(results, settings.runs_dir, bench_settings)
+
+    def rate(stats: dict[str, float]) -> str:
+        return (
+            f"{stats['median_per_sec']:.1f}/s "
+            f"[{stats['min_per_sec']:.1f}-{stats['max_per_sec']:.1f}]"
+        )
+
+    for r in results:
+        print(
+            f"~{r['target_tokens']} tok (mean {r['mean_tokens']:.0f}): "
+            f"embed {rate(r['embed'])} chunks | rerank {rate(r['rerank'])} pairs"
+        )
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -138,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
     smoke = sub.add_parser("smoke", help="pre-flight (and with --send, run) a tiny live check")
     smoke.add_argument("--send", action="store_true", help="make the paid calls (~$0.000002)")
     smoke.set_defaults(func=_smoke)
+    bench = sub.add_parser("bench-local", help="benchmark local embedder/reranker CPU throughput")
+    bench.add_argument("--threads", type=int, default=None, help="ONNX threads (default: auto)")
+    bench.add_argument("--chunks", type=int, default=128, help="chunks embedded per repeat")
+    bench.add_argument("--pairs", type=int, default=64, help="pairs reranked per repeat")
+    bench.add_argument("--repeats", type=int, default=3, help="timed repeats after warm-up")
+    bench.set_defaults(func=_bench_local)
     return parser
 
 

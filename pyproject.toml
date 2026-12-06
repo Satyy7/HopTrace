@@ -5,6 +5,7 @@ description = "Evaluation-driven agentic RAG for multi-hop QA (MultiHop-RAG)."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "fastembed>=0.9.1",
     "langsmith>=0.16.8",
     "openai>=3.65.0",
     "pydantic>=2.9",

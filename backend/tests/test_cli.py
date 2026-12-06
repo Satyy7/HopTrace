@@ -88,6 +88,66 @@ def test_prices_saves_snapshot(
     assert "m/x" in capsys.readouterr().out
 
 
+class _FakeLocal:
+    def __init__(self, models_dir: Path, threads: int | None = None) -> None:
+        self.snapshot = models_dir / "snap"
+
+    def embed_documents(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+        return [[0.0] for _ in texts]
+
+    def token_counts(self, texts: list[str]) -> list[int]:
+        return [len(t.split()) for t in texts]
+
+    def score(self, query: str, documents: list[str], batch_size: int = 32) -> list[float]:
+        return [0.0] * len(documents)
+
+
+def test_bench_local_writes_artifact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(HOPTRACE_MODELS_DIR=tmp_path, HOPTRACE_RUNS_DIR=tmp_path / "runs")
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.LocalEmbedder", _FakeLocal)
+    monkeypatch.setattr("app.cli.LocalReranker", _FakeLocal)
+    assert main(["bench-local", "--chunks", "4", "--pairs", "2", "--repeats", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "chunks | rerank" in out
+    assert len(list((tmp_path / "runs" / "bench").glob("bench-local-*.json"))) == 1
+
+
+def test_bench_local_requires_models_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
+    assert main(["bench-local"]) == 1
+
+
+def test_smoke_prints_report_and_closes_tracer(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[bool] = []
+
+    class FakeTracer:
+        def close(self) -> None:
+            closed.append(True)
+
+    class FakeGateway:
+        async def __aenter__(self) -> "FakeGateway":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    async def fake_run_smoke(gateway: object, tracer: object, *, send: bool) -> list[str]:
+        return [f"send={send}"]
+
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
+    monkeypatch.setattr("app.cli.build_tracer", lambda settings: FakeTracer())
+    monkeypatch.setattr("app.cli.build_gateway", lambda settings, run_id: FakeGateway())
+    monkeypatch.setattr("app.cli.run_smoke", fake_run_smoke)
+    assert main(["smoke"]) == 0
+    assert capsys.readouterr().out.strip() == "send=False"
+    assert closed == [True]
+
+
 def test_doctor_exit_code_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
     assert main(["doctor"]) == 1
