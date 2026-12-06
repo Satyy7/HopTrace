@@ -1,19 +1,18 @@
 """CPU throughput benchmark for the local embedder and reranker; results go to a run artifact."""
 
-import json
 import os
 import platform
 import statistics
-import subprocess
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+
+from app.artifacts import write_run_artifact
 
 # News-style filler so token statistics resemble the corpus (2023 news articles).
 _PARAGRAPH = (
@@ -121,26 +120,11 @@ def _cpu_name() -> str:
     return platform.processor() or "unknown"
 
 
-def _git_sha() -> str | None:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=10
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return out.stdout.strip()
-
-
 def write_artifact(
     results: list[dict[str, Any]], runs_dir: Path, settings: dict[str, Any]
 ) -> tuple[str, Path]:
     """Write results plus environment details to ``runs/bench/<run_id>.json``."""
-    now = datetime.now(UTC)
-    run_id = f"bench-local-{now:%Y%m%dT%H%M%SZ}"
-    artifact = {
-        "run_id": run_id,
-        "timestamp": now.isoformat(timespec="seconds"),
-        "git_sha": _git_sha(),
+    payload = {
         "machine": {
             "cpu": _cpu_name(),
             "logical_cpus": os.cpu_count(),
@@ -151,7 +135,4 @@ def write_artifact(
         "settings": settings,
         "results": results,
     }
-    path = runs_dir / "bench" / f"{run_id}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(artifact, indent=2), encoding="utf-8")
-    return run_id, path
+    return write_run_artifact(runs_dir, "bench", "bench-local", payload)

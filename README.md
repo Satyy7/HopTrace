@@ -18,6 +18,8 @@ Copy-Item .env.example .env   # then fill in the keys
 docker compose up -d          # Qdrant on 127.0.0.1:6333
 uv sync
 uv run hoptrace doctor        # checks Python, local models, Qdrant, API keys
+uv run hoptrace data download # MultiHop-RAG at a pinned revision, SHA-256 verified
+uv run hoptrace data validate # integrity checks, per-type stats, samples -> runs/data/
 uv run pytest
 uv run ruff check . ; uv run ruff format --check .
 ```
@@ -26,3 +28,10 @@ Behind a TLS-inspecting proxy, `pyproject.toml` already tells uv to use the Wind
 certificate store.
 
 Results, with confidence intervals, cost and run IDs, will be published in `docs/RESULTS.md`.
+
+## Dataset
+
+[MultiHop-RAG](https://github.com/yixuantt/MultiHop-RAG) (Tang & Yang, COLM 2024): 609 news
+articles and 2,556 queries, licensed ODC-BY. The files are fetched from the Hugging Face
+mirror at a pinned commit and must match the SHA-256 recorded in the authors' GitHub repo.
+They are not redistributed here.

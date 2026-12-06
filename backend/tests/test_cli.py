@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -151,3 +152,33 @@ def test_smoke_prints_report_and_closes_tracer(
 def test_doctor_exit_code_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.cli.get_settings", lambda: _settings())
     assert main(["doctor"]) == 1
+
+
+def test_data_validate_writes_artifact_and_samples(
+    toy_raw: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(HOPTRACE_DATA_DIR=data_dir, HOPTRACE_RUNS_DIR=data_dir / "runs")
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    # The toy dataset is not the full 609/2,556, so validation reports the counts and exits 1.
+    assert main(["data", "validate"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] expected 609 articles, found 2" in out
+    assert "[null_query]" in out and "fact: Alpha reported record profits." in out
+    [artifact] = (data_dir / "runs" / "data").glob("data-validate-*.json")
+    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    assert payload["source"]["license"] == "ODC-BY"
+    assert set(payload["source"]["sha256"]) == {"corpus.json", "MultiHopRAG.json"}
+    assert payload["stats"]["queries"]["total"] == 4
+    assert len(payload["samples"]) == 4 and all(
+        s["qid"].startswith("q-") for s in payload["samples"]
+    )
+
+
+def test_data_download_prints_each_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=tmp_path))
+    monkeypatch.setattr("app.cli.download.fetch", lambda client, raw_dir: [f"to {raw_dir.name}"])
+    assert main(["data", "download"]) == 0
+    assert capsys.readouterr().out.strip() == "to multihop-rag"

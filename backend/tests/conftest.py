@@ -1,4 +1,12 @@
+import copy
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import pytest
+
+from app.data.download import CORPUS_FILE, QUERIES_FILE
 
 _ISOLATED_ENV = (
     "OPENROUTER_API_KEY",
@@ -20,3 +28,94 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's real shell environment out of every test."""
     for name in _ISOLATED_ENV:
         monkeypatch.delenv(name, raising=False)
+
+
+def article(n: int, body: str) -> dict[str, Any]:
+    return {
+        "title": f"Title {n}",
+        "author": None if n == 2 else f"Author {n}",
+        "source": f"Source {n}",
+        "category": "technology",
+        "published_at": f"2023-10-0{n}T12:00:00+00:00",
+        "url": f"https://example.com/{n}",
+        "body": body,
+    }
+
+
+def evidence(art: dict[str, Any], fact: str) -> dict[str, Any]:
+    return {k: art[k] for k in ("title", "author", "source", "category", "published_at", "url")} | {
+        "fact": fact
+    }
+
+
+ART1 = article(1, "Alpha reported record profits. Beta was sued. Beta was sued.")
+ART2 = article(2, "Gamma launched a phone. Alpha hired a new CEO.")
+
+
+def toy_records() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Two articles and one query of each type; ``Beta was sued.`` occurs twice in ART1."""
+    queries = [
+        {
+            "query": "Which company had record profits and hired a CEO?",
+            "answer": "Alpha",
+            "question_type": "inference_query",
+            "evidence_list": [
+                evidence(ART1, "Alpha reported record profits."),
+                evidence(ART2, "Alpha hired a new CEO."),
+            ],
+        },
+        {
+            "query": "Do both sources discuss companies?",
+            "answer": "Yes",
+            "question_type": "comparison_query",
+            "evidence_list": [
+                evidence(ART1, "Beta was sued."),
+                evidence(ART2, "Gamma launched a phone."),
+            ],
+        },
+        {
+            "query": "Was the lawsuit reported before the launch?",
+            "answer": "no",
+            "question_type": "temporal_query",
+            "evidence_list": [
+                evidence(ART1, "Alpha reported record profits."),
+                evidence(ART2, "Gamma launched a phone."),
+                evidence(ART2, "Alpha hired a new CEO."),
+            ],
+        },
+        {
+            "query": "What colour is Delta's logo?",
+            "answer": "Insufficient information.",
+            "question_type": "null_query",
+            "evidence_list": [],
+        },
+    ]
+    return [ART1, ART2], queries
+
+
+def write_raw(raw_dir: Path, articles: list[dict[str, Any]], queries: list[dict[str, Any]]) -> Path:
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / CORPUS_FILE).write_text(json.dumps(articles), encoding="utf-8")
+    (raw_dir / QUERIES_FILE).write_text(json.dumps(queries), encoding="utf-8")
+    return raw_dir
+
+
+Mutator = Callable[[list[dict[str, Any]], list[dict[str, Any]]], None]
+
+
+@pytest.fixture
+def make_raw(tmp_path: Path) -> Callable[[Mutator | None], Path]:
+    """Write a (optionally mutated) copy of the toy dataset; return its raw directory."""
+
+    def make(mutate: Mutator | None = None) -> Path:
+        articles, queries = copy.deepcopy(toy_records())
+        if mutate is not None:
+            mutate(articles, queries)
+        return write_raw(tmp_path / "raw" / "multihop-rag", articles, queries)
+
+    return make
+
+
+@pytest.fixture
+def toy_raw(make_raw: Callable[[Mutator | None], Path]) -> Path:
+    return make_raw(None)

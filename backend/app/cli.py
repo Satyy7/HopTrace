@@ -8,12 +8,17 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
 import httpx2
 import truststore
 
+from app.artifacts import write_run_artifact
 from app.config import Settings, get_settings
+from app.data import download
+from app.data.multihop import Query, load_dataset, validate
+from app.data.stats import dataset_stats, sample_queries
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD
 from app.gateway.client import build_gateway
 from app.gateway.ledger import Ledger
@@ -156,6 +161,71 @@ def _bench_local(args: argparse.Namespace) -> int:
     return 0
 
 
+def _raw_dir(settings: Settings) -> Path:
+    return settings.data_dir / "raw" / "multihop-rag"
+
+
+def _data_download(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with httpx2.Client(verify=context, timeout=60.0) as client:
+        for line in download.fetch(client, _raw_dir(settings)):
+            print(line)
+    return 0
+
+
+def _format_sample(query: Query) -> list[str]:
+    lines = [f"[{query.question_type}] {query.qid}", f"  Q: {query.query}", f"  A: {query.answer}"]
+    for evidence in query.evidence_list:
+        lines.append(f'  - {evidence.source}, {evidence.published_at:%Y-%m-%d}, "{evidence.title}"')
+        lines.append(f"    fact: {evidence.fact}")
+    return lines
+
+
+def _data_validate(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    raw_dir = _raw_dir(settings)
+    dataset = load_dataset(raw_dir)
+    problems = validate(dataset)
+    for problem in problems:
+        print(f"[FAIL] {problem}")
+    stats = dataset_stats(dataset)
+    samples = sample_queries(dataset)
+    payload = {
+        "source": {
+            "huggingface": f"{download.HF_REPO}@{download.HF_REVISION}",
+            "github_lfs_hashes": f"{download.GITHUB_REPO}@{download.GITHUB_REVISION}",
+            "license": download.LICENSE,
+            "sha256": {f.name: download.sha256_file(raw_dir / f.name) for f in download.FILES},
+        },
+        "problems": problems,
+        "stats": stats,
+        "samples": [q.model_dump(mode="json") | {"qid": q.qid} for q in samples],
+    }
+    run_id, path = write_run_artifact(settings.runs_dir, "data", "data-validate", payload)
+
+    corpus = stats["corpus"]
+    print(
+        f"{corpus['articles']} articles, {corpus['sources']} sources, "
+        f"{corpus['published_min'][:10]} to {corpus['published_max'][:10]}, "
+        f"body words median {corpus['body_words']['median']:.0f} "
+        f"(p90 {corpus['body_words']['p90']:.0f}, max {corpus['body_words']['max']})"
+    )
+    print(f"{stats['queries']['total']} queries:")
+    for name, t in stats["queries"]["by_type"].items():
+        print(
+            f"  {name:17} n={t['n']:4}  evidence/query {t['evidence_per_query']}  "
+            f"docs/query {t['docs_per_query']}  yes/no {t['yes_no_share']:.0%}  "
+            f"distinct answers {t['distinct_answers']}"
+        )
+    print(f"evidence: {stats['evidence']}")
+    for query in samples:
+        print()
+        print("\n".join(_format_sample(query)))
+    print(f"\nrun_id {run_id} -> {path}")
+    return 1 if problems else 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -182,6 +252,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--pairs", type=int, default=64, help="pairs reranked per repeat")
     bench.add_argument("--repeats", type=int, default=3, help="timed repeats after warm-up")
     bench.set_defaults(func=_bench_local)
+    data = sub.add_parser("data", help="download and validate the MultiHop-RAG dataset (free)")
+    data_sub = data.add_subparsers(dest="data_command", required=True)
+    data_sub.add_parser(
+        "download", help="fetch the pinned dataset files into data/raw and verify SHA-256"
+    ).set_defaults(func=_data_download)
+    data_sub.add_parser(
+        "validate", help="check integrity, print stats and samples, write a run artifact"
+    ).set_defaults(func=_data_validate)
     return parser
 
 
