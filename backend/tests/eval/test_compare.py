@@ -15,7 +15,7 @@ from app.eval.compare import (
 )
 from app.eval.config import OracleRetrieval, RunConfig
 from app.eval.pipelines import QueryOutput
-from app.eval.runner import RunInputs, run_eval
+from app.eval.runner import RunInputs, run_eval, start_run
 
 
 class _Fixed:
@@ -43,9 +43,8 @@ def make_run(toy_raw: Path, tmp_path: Path):
 
     def make(pipeline: _Fixed, split_sha: str = "s" * 64, subset: int | None = None) -> Path:
         inputs = RunInputs(queries[:subset], gold, "dev", split_sha, {"corpus.json": "c"})
-        _, run_dir, _ = asyncio.run(
-            run_eval(config, Path("c.toml"), inputs, pipeline, tmp_path / "runs", 2)
-        )
+        _, run_dir = start_run(tmp_path / "runs", config)
+        asyncio.run(run_eval(config, Path("c.toml"), inputs, pipeline, run_dir, 2))
         return run_dir
 
     return make

@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import REPO_ROOT
-from app.eval.config import OracleRetrieval, RandomRetrieval, load_config
+from app.eval.config import Generation, NoRetrieval, OracleRetrieval, RandomRetrieval, load_config
 
 BASE = 'name = "x"\nchunkset = "chunks-0123456789ab"\n'
 
@@ -46,6 +46,37 @@ def test_hash_ignores_layout_but_not_values(tmp_path: Path) -> None:
 def test_invalid_configs_are_rejected(tmp_path: Path, text: str) -> None:
     with pytest.raises(ValidationError):
         load_config(_write(tmp_path, text))
+
+
+CLOSED_BOOK = '[retrieval]\nkind = "none"\n[generation]\nprompt = "closed-book-v1"\n'
+
+
+def test_closed_book_config(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, BASE + CLOSED_BOOK))
+    assert isinstance(config.retrieval, NoRetrieval)
+    assert config.generation == Generation(prompt="closed-book-v1", max_tokens=64)
+    assert config.canonical()["generation"] == {"prompt": "closed-book-v1", "max_tokens": 64}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (BASE + '[retrieval]\nkind = "none"\n', "needs a \\[generation\\] section"),
+        (BASE + '[retrieval]\nkind = "oracle"\n[generation]\nprompt = "closed-book-v1"\n', "only"),
+        (BASE + CLOSED_BOOK.replace("closed-book-v1", "v0"), "unknown prompt"),
+        (BASE + CLOSED_BOOK + "max_tokens = 0\n", "greater than or equal to 1"),
+    ],
+)
+def test_invalid_generation_configs(tmp_path: Path, text: str, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        load_config(_write(tmp_path, text))
+
+
+def test_optional_sections_do_not_change_existing_hashes() -> None:
+    # Hashes recorded in earlier run manifests must stay valid when the schema grows.
+    oracle = load_config(REPO_ROOT / "configs" / "oracle.toml")
+    assert "generation" not in oracle.canonical()
+    assert oracle.sha256().startswith("b7f0682abfa0")
 
 
 def test_committed_configs_parse() -> None:

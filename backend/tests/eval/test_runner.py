@@ -9,7 +9,7 @@ from app.data.gold import GoldFact
 from app.data.multihop import Query, load_dataset
 from app.eval.config import OracleRetrieval, RandomRetrieval, RunConfig
 from app.eval.pipelines import OraclePipeline, QueryOutput, RandomPipeline, build_pipeline
-from app.eval.runner import RunInputs, aggregate, run_eval, score_row
+from app.eval.runner import RunInputs, aggregate, run_eval, score_row, start_run
 
 
 @pytest.fixture
@@ -92,6 +92,17 @@ def test_aggregate_means_by_type_and_answers(toy: tuple) -> None:
     assert metrics["answers"]["accuracy_lower"] == 1.0
     assert metrics["answers"]["accuracy_lower_ci95"] == [1.0, 1.0]
     assert metrics["answers"]["abstention_recall"] == 1.0
+    by_type = metrics["answers"]["by_type"]
+    assert sorted(by_type) == [
+        "comparison_query",
+        "inference_query",
+        "null_query",
+        "temporal_query",
+    ]
+    assert by_type["temporal_query"]["accuracy_lower"] == 1.0
+    assert by_type["null_query"]["answerable"] == 0
+    assert by_type["null_query"]["abstention_recall"] == 1.0
+    assert "accuracy_lower_ci95" not in by_type["null_query"]
     assert metrics["latency_ms"]["p50"] == 1.5
 
 
@@ -123,14 +134,24 @@ class _Flaky:
 def test_run_eval_writes_folder_and_marks_partial_runs(toy: tuple, tmp_path: Path) -> None:
     queries, gold = toy
     config = _config(OracleRetrieval(kind="oracle"))
-    run_id, run_dir, metrics = asyncio.run(
-        run_eval(config, Path("configs/t.toml"), _inputs(queries, gold), _Flaky(), tmp_path, 2)
+    run_id, run_dir = start_run(tmp_path, config)
+    metrics = asyncio.run(
+        run_eval(
+            config,
+            Path("configs/t.toml"),
+            _inputs(queries, gold),
+            _Flaky(),
+            run_dir,
+            2,
+            {"generation": {"prompt": "p"}},
+        )
     )
     assert run_dir == tmp_path / "eval" / run_id and run_id.startswith("t-")
     manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
     assert manifest["status"] == "partial"
     assert manifest["config_sha256"] == config.sha256()
     assert manifest["split"] == "dev" and manifest["config_path"] == "configs/t.toml"
+    assert manifest["generation"] == {"prompt": "p"}
     rows = [json.loads(x) for x in (run_dir / "results.jsonl").read_text("utf-8").splitlines()]
     assert [r["qid"] for r in rows] == sorted(q.qid for q in queries)
     assert sum(r["error"] is not None for r in rows) == 1 == metrics["errors"]

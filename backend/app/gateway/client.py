@@ -97,6 +97,12 @@ class Gateway:
         self._semaphore = asyncio.Semaphore(concurrency)
         self._reserved = dict.fromkeys(Category, 0.0)
 
+    def bind_run(self, run_id: str) -> None:
+        """Tag later ledger entries with ``run_id``; runs are created after pre-flight."""
+        if self._run_id is not None:
+            raise RuntimeError(f"gateway already bound to run {self._run_id}")
+        self._run_id = run_id
+
     async def __aenter__(self) -> "Gateway":
         """Use as ``async with build_gateway(settings) as gw:`` so resources are released."""
         return self
@@ -124,7 +130,7 @@ class Gateway:
             raise RunApprovalRequiredError(
                 f"estimate ${report.estimate_usd:.4f} for {report.calls - report.cached_calls} "
                 f"uncached calls exceeds ${RUN_APPROVAL_THRESHOLD_USD:.2f}; "
-                "pass approved_usd to run it"
+                "approve it explicitly (CLI: --approve-usd)"
             )
         self._guard.check(category, report.estimate_usd, self._ledger.spent_by_category())
         return report

@@ -102,7 +102,8 @@ def _label(record: RunRecord) -> str:
     return f"{record.manifest['config']['name']}{marks}"
 
 
-def _accuracy(answers: dict[str, Any] | None) -> str:
+def format_accuracy(answers: dict[str, Any] | None) -> str:
+    """Accuracy bounds over answerable queries, e.g. ``0.412-0.455 (12 pending)``."""
     if not answers or answers["accuracy_lower"] is None:
         return _DASH
     lower, upper = answers["accuracy_lower"], answers["accuracy_upper"]
@@ -129,7 +130,7 @@ def _main_table(records: list[RunRecord]) -> list[str]:
                 str(r.metrics["queries"]),
                 str(r.metrics["errors"]),
                 *(_ci(overall.get(m)) for m in TABLE_METRICS),
-                _accuracy(r.metrics["answers"]),
+                format_accuracy(r.metrics["answers"]),
                 f"{r.metrics['cost_usd']:.6f}",
                 _DASH if p50 is None else f"{p50:.1f}",
             ]

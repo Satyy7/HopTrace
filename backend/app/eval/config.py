@@ -6,7 +6,9 @@ import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.generation.prompts import PROMPTS
 
 
 class _Strict(BaseModel):
@@ -26,7 +28,27 @@ class RandomRetrieval(_Strict):
     seed: int = 0
 
 
-Retrieval = Annotated[OracleRetrieval | RandomRetrieval, Field(discriminator="kind")]
+class NoRetrieval(_Strict):
+    """Retrieves nothing: the generator answers closed-book."""
+
+    kind: Literal["none"]
+
+
+Retrieval = Annotated[OracleRetrieval | RandomRetrieval | NoRetrieval, Field(discriminator="kind")]
+
+
+class Generation(_Strict):
+    """Answer generation with the approved generator model and a versioned prompt."""
+
+    prompt: str
+    max_tokens: int = Field(default=64, ge=1, le=1024)
+
+    @field_validator("prompt")
+    @classmethod
+    def _known_prompt(cls, name: str) -> str:
+        if name not in PROMPTS:
+            raise ValueError(f"unknown prompt {name!r}; choose one of {', '.join(PROMPTS)}")
+        return name
 
 
 class RunConfig(_Strict):
@@ -37,10 +59,24 @@ class RunConfig(_Strict):
     chunkset: str = Field(pattern=r"^chunks-[0-9a-f]{12}$")
     retrieval_depth: int = Field(default=50, ge=1, le=200)
     retrieval: Retrieval
+    generation: Generation | None = None
+
+    @model_validator(mode="after")
+    def _supported(self) -> "RunConfig":
+        closed_book = isinstance(self.retrieval, NoRetrieval)
+        if closed_book and self.generation is None:
+            raise ValueError("retrieval kind 'none' needs a [generation] section")
+        if not closed_book and self.generation is not None:
+            raise ValueError("generation is only supported with retrieval kind 'none' so far")
+        return self
+
+    def canonical(self) -> dict[str, object]:
+        """JSON form with unset optional sections left out, so adding one keeps old hashes."""
+        return self.model_dump(mode="json", exclude_none=True)
 
     def sha256(self) -> str:
         """Hash the canonical JSON form, so equal configs match whatever the TOML layout."""
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        canonical = json.dumps(self.canonical(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

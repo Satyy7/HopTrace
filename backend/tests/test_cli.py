@@ -1,13 +1,23 @@
 import json
+import sqlite3
 from functools import partial
 from pathlib import Path
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 
 from app.cli import _diff_line, main, run_checks
-from app.config import Settings
+from app.config import REPO_ROOT, Settings
 from app.data.splits import make_splits
+from app.gateway.budget import BudgetGuard
+from app.gateway.cache import ResponseCache
+from app.gateway.client import Gateway
+from app.gateway.ledger import Ledger
+from app.gateway.models import GENERATOR
 from app.gateway.pricing import Price, PriceSnapshot
+from app.gateway.tracing import Tracer
+from app.generation.prompts import CLOSED_BOOK_V1
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER
 
 
@@ -296,6 +306,127 @@ def test_eval_end_to_end_on_toy_data(
     corpus.write_text(corpus.read_text("utf-8") + " ", encoding="utf-8")
     assert main(["eval", str(config), "--split", "dev"]) == 2
     assert "raw dataset differs" in capsys.readouterr().err
+
+
+def _chat_reply(request: httpx2.Request, sent: list[dict]) -> httpx2.Response:
+    sent.append(json.loads(request.content))
+    return httpx2.Response(
+        200,
+        json={
+            "id": f"gen-{len(sent)}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": GENERATOR.model,
+            "provider": "Alibaba",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": " Yes\n"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 60, "completion_tokens": 1, "cost": 1e-6},
+        },
+    )
+
+
+def test_closed_book_eval_preflights_then_runs_through_the_gateway(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    config = tmp_path / "closed-book.toml"
+    config.write_text(
+        f'name = "closed-book"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "none"\n'
+        '[generation]\nprompt = "closed-book-v1"\n',
+        encoding="utf-8",
+    )
+
+    sent: list[dict] = []
+    price = {"completion": 1.3e-7}
+
+    def gateway(settings: Settings, run_id: str | None = None) -> Gateway:
+        client = AsyncOpenAI(
+            api_key="test",
+            base_url="https://openrouter.test/api/v1",
+            http_client=httpx2.AsyncClient(
+                transport=httpx2.MockTransport(partial(_chat_reply, sent=sent))
+            ),
+        )
+        prices = PriceSnapshot("t", {GENERATOR.model: Price(3e-8, price["completion"], 0, "x")})
+        return Gateway(
+            client=client,
+            cache=ResponseCache(tmp_path / "cache.sqlite"),
+            ledger=Ledger(tmp_path / "ledger.sqlite"),
+            guard=BudgetGuard(),
+            prices=prices,
+        )
+
+    monkeypatch.setattr("app.cli.build_gateway", gateway)
+    monkeypatch.setattr(
+        "app.cli.build_tracer", lambda settings: Tracer(client=None, quota=None, project="t")
+    )
+    eval_args = ["eval", str(config), "--split", "dev"]
+    capsys.readouterr()
+
+    # Dry run: estimate only, nothing sent, no run folder.
+    assert main([*eval_args, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight: 4 calls, 0 cached, estimate $0.0000" in out
+    assert "dry run: nothing sent" in out
+    assert sent == [] and not (tmp_path / "runs" / "eval").exists()
+
+    # An estimate above $0.25 is refused unless approved, before anything is sent.
+    price["completion"] = 1e-3
+    assert main(eval_args) == 2
+    assert "--approve-usd" in capsys.readouterr().err
+    assert sent == [] and not (tmp_path / "runs" / "eval").exists()
+    price["completion"] = 1.3e-7
+
+    assert main(eval_args) == 0
+    out = capsys.readouterr().out
+    assert len(sent) == 4
+    assert "closed-book on dev: 4 queries, 0 errors" in out
+    assert "answer accuracy" in out and "cost $0.000004" in out
+    [run_dir] = (tmp_path / "runs" / "eval").iterdir()
+    generation = json.loads((run_dir / "manifest.json").read_text("utf-8"))["generation"]
+    assert generation["model"] == GENERATOR.model
+    assert generation["prompt_sha256"] == CLOSED_BOOK_V1.sha256()
+    assert generation["preflight"]["calls"] == 4
+    rows = [json.loads(x) for x in (run_dir / "results.jsonl").read_text("utf-8").splitlines()]
+    assert {r["answer"] for r in rows} == {"Yes"}
+    con = sqlite3.connect(tmp_path / "ledger.sqlite")
+    assert con.execute("SELECT DISTINCT run_id FROM calls").fetchall() == [(run_dir.name,)]
+    con.close()
+
+    # A rerun is served from the cache: free, and the pre-flight says so.
+    assert main([*eval_args, "--dry-run"]) == 0
+    assert "pre-flight: 4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
+
+
+def test_eval_dry_run_of_a_free_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.cli.load_run_inputs", lambda *a, **k: (None, tmp_path))
+    monkeypatch.setattr("app.cli.load_chunks", lambda path: [])
+    assert main(["eval", str(REPO_ROOT / "configs" / "oracle.toml"), "--dry-run"]) == 0
+    assert "pre-flight: no paid calls" in capsys.readouterr().out
 
 
 def test_compare_and_report_two_toy_runs(

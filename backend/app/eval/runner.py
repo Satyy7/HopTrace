@@ -122,6 +122,16 @@ def _answer_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
+def _answers(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_type[row["question_type"]].append(row)
+    return {
+        **_answer_block(rows),
+        "by_type": {t: _answer_block(rs) for t, rs in sorted(by_type.items())},
+    }
+
+
 def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute ``metrics.json`` from result rows."""
     ok = [r for r in rows if r["error"] is None]
@@ -139,7 +149,7 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "overall": _estimates(with_retrieval) if with_retrieval else None,
             "by_type": {t: {"n": len(rs), **_estimates(rs)} for t, rs in sorted(by_type.items())},
         },
-        "answers": _answer_block(answered) if answered else None,
+        "answers": _answers(answered) if answered else None,
         "cost_usd": sum(r["cost_usd"] for r in rows),
         "latency_ms": {
             "p50": statistics.median(latencies) if latencies else None,
@@ -159,12 +169,16 @@ async def run_eval(
     config_path: Path,
     inputs: RunInputs,
     pipeline: Pipeline,
-    runs_dir: Path,
+    run_dir: Path,
     concurrency: int,
-) -> tuple[str, Path, dict[str, Any]]:
-    """Evaluate ``pipeline`` on ``inputs``, write the run folder, return (run_id, path, metrics)."""
+    extra_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate ``pipeline`` on ``inputs`` into ``run_dir`` (from ``start_run``); return metrics.
+
+    ``extra_manifest`` adds keys to the manifest, such as the generator and pre-flight estimate.
+    """
     started = datetime.now(UTC)
-    run_id, run_dir = create_run_dir(runs_dir, "eval", config.name)
+    run_id = run_dir.name
     queries = sorted(inputs.queries, key=lambda q: q.qid)
     outcomes = await _execute(pipeline, queries, concurrency)
     rows = [
@@ -184,17 +198,23 @@ async def run_eval(
         "git_dirty": git_dirty(),
         "config_path": config_path.as_posix(),
         "config_sha256": config.sha256(),
-        "config": config.model_dump(mode="json"),
+        "config": config.canonical(),
         "split": inputs.split,
         "split_sha256": inputs.split_sha256,
         "dataset_sha256": inputs.dataset_sha256,
         "chunkset": config.chunkset,
         "python": platform.python_version(),
         "packages": {p: version(p) for p in _PACKAGES},
+        **(extra_manifest or {}),
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    return run_id, run_dir, metrics
+    return metrics
+
+
+def start_run(runs_dir: Path, config: RunConfig) -> tuple[str, Path]:
+    """Create a new, empty ``runs/eval/<run_id>/`` folder for ``config``."""
+    return create_run_dir(runs_dir, "eval", config.name)
 
 
 class DatasetMismatchError(RuntimeError):

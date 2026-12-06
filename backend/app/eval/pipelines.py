@@ -3,12 +3,17 @@
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
 from app.data.multihop import Query
-from app.eval.config import OracleRetrieval, RandomRetrieval, RunConfig
+from app.eval.config import NoRetrieval, OracleRetrieval, RandomRetrieval, RunConfig
+from app.gateway.budget import Category
+from app.gateway.client import Gateway
+from app.gateway.models import GENERATOR, chat_body
+from app.gateway.tracing import Tracer
+from app.generation.prompts import Prompt, get_prompt
 
 
 @dataclass(frozen=True)
@@ -27,12 +32,24 @@ class QueryOutput:
 class Pipeline(Protocol):
     """Anything that turns a query into a ``QueryOutput``."""
 
+    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+        """Request bodies of the paid calls ``run`` will make, for the pre-flight estimate."""
+        ...
+
     async def run(self, query: Query) -> QueryOutput:
         """Process one query."""
         ...
 
 
-class OraclePipeline:
+class _Free:
+    """Mixin for pipelines that make no paid calls."""
+
+    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+        """No paid calls."""
+        return []
+
+
+class OraclePipeline(_Free):
     """Retrieves exactly the gold chunks, in evidence order (null queries get nothing)."""
 
     def __init__(self, gold: Mapping[str, Sequence[GoldFact]], depth: int) -> None:
@@ -46,7 +63,7 @@ class OraclePipeline:
         return QueryOutput(tuple(ranked)[: self._depth], None)
 
 
-class RandomPipeline:
+class RandomPipeline(_Free):
     """Retrieves ``depth`` chunks uniformly at random; the draw depends only on seed and qid."""
 
     def __init__(self, chunk_ids: Sequence[str], depth: int, seed: int) -> None:
@@ -61,12 +78,54 @@ class RandomPipeline:
         return QueryOutput(tuple(rng.sample(self._chunk_ids, self._depth)), None)
 
 
+class ClosedBookPipeline:
+    """Asks the generator with no context: measures what the model already knows.
+
+    MultiHop-RAG's articles are 2023 news a model may have seen in training, so every
+    retrieval pipeline's answer accuracy is read against this baseline.
+    """
+
+    def __init__(
+        self, gateway: Gateway, tracer: Tracer, prompt: Prompt, max_tokens: int, name: str
+    ) -> None:
+        """Generate through ``gateway``; ``name`` labels the per-query traces."""
+        self._gateway, self._tracer = gateway, tracer
+        self._prompt, self._max_tokens, self._name = prompt, max_tokens, name
+
+    def _body(self, query: Query) -> dict[str, Any]:
+        return chat_body(GENERATOR, self._prompt.messages(query.query), max_tokens=self._max_tokens)
+
+    def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+        """One generator call per query."""
+        return [self._body(q) for q in queries]
+
+    async def run(self, query: Query) -> QueryOutput:
+        """Generate the answer (cache hits cost $0)."""
+        with self._tracer.root(
+            self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
+        ):
+            result = await self._gateway.chat(Category.GENERATION, self._body(query))
+        return QueryOutput(None, result.text.strip(), result.cost_usd)
+
+
 def build_pipeline(
-    config: RunConfig, chunks: Sequence[Chunk], gold: Mapping[str, Sequence[GoldFact]]
+    config: RunConfig,
+    chunks: Sequence[Chunk],
+    gold: Mapping[str, Sequence[GoldFact]],
+    *,
+    gateway: Gateway | None = None,
+    tracer: Tracer | None = None,
 ) -> Pipeline:
-    """Instantiate the pipeline a config describes."""
+    """Instantiate the pipeline a config describes; generating ones need a gateway and tracer."""
     match config.retrieval:
         case OracleRetrieval():
             return OraclePipeline(gold, config.retrieval_depth)
         case RandomRetrieval(seed=seed):
             return RandomPipeline([c.chunk_id for c in chunks], config.retrieval_depth, seed)
+        case NoRetrieval():
+            if config.generation is None or gateway is None or tracer is None:
+                raise ValueError(f"{config.name} generates answers: pass a gateway and tracer")
+            prompt = get_prompt(config.generation.prompt)
+            return ClosedBookPipeline(
+                gateway, tracer, prompt, config.generation.max_tokens, config.name
+            )

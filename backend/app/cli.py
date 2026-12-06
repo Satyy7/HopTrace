@@ -18,7 +18,7 @@ import truststore
 from app.artifacts import write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
-from app.data.chunking import MAX_TOKENS, load_tokenizer, tokenizer_file
+from app.data.chunking import MAX_TOKENS, Chunk, load_tokenizer, tokenizer_file
 from app.data.chunkset import ChunksetNotFoundError, build_chunkset, chunk_inputs, load_chunks
 from app.data.download import ChecksumError
 from app.data.multihop import Query, load_dataset, validate
@@ -39,18 +39,25 @@ from app.eval.compare import (
     find_run,
     format_p_value,
 )
-from app.eval.config import load_config
+from app.eval.config import Generation, RunConfig, load_config
 from app.eval.pipelines import build_pipeline
-from app.eval.report import render_report, select_runs
-from app.eval.runner import DatasetMismatchError, load_run_inputs, run_eval
+from app.eval.report import format_accuracy, render_report, select_runs
+from app.eval.runner import (
+    DatasetMismatchError,
+    RunInputs,
+    load_run_inputs,
+    run_eval,
+    start_run,
+)
 from app.eval.store import METRICS, RunStore
-from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError
-from app.gateway.client import build_gateway
+from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError, Category
+from app.gateway.client import RunApprovalRequiredError, build_gateway
 from app.gateway.ledger import Ledger
-from app.gateway.models import APPROVED
-from app.gateway.pricing import fetch_snapshot
+from app.gateway.models import APPROVED, GENERATOR
+from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
 from app.gateway.tracing import build_tracer
+from app.generation.prompts import get_prompt
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 from app.retrieval.bench import run_benchmark, write_artifact
 from app.retrieval.local import LocalEmbedder, LocalReranker
@@ -64,6 +71,7 @@ _EXPECTED_ERRORS = (
     ChunksetNotFoundError,
     DatasetMismatchError,
     LockedSplitError,
+    RunApprovalRequiredError,
     SplitIntegrityError,
 )
 
@@ -314,20 +322,108 @@ def _with_ci(estimate: dict[str, Any]) -> str:
     return f"{estimate['mean']:.3f} [{low:.3f}, {high:.3f}]"
 
 
+def _generation_manifest(generation: Generation, report: PreflightReport) -> dict[str, Any]:
+    prompt = get_prompt(generation.prompt)
+    return {
+        "generation": {
+            "model": GENERATOR.model,
+            "provider": GENERATOR.provider,
+            "reasoning": dict(GENERATOR.reasoning or {}),
+            "prompt": prompt.name,
+            "prompt_sha256": prompt.sha256(),
+            "max_tokens": generation.max_tokens,
+            "preflight": {
+                "calls": report.calls,
+                "cached_calls": report.cached_calls,
+                "estimate_usd": report.estimate_usd,
+            },
+        }
+    }
+
+
+async def _run_eval(
+    args: argparse.Namespace,
+    settings: Settings,
+    config: RunConfig,
+    inputs: RunInputs,
+    chunks: Sequence[Chunk],
+) -> tuple[str, Path, dict[str, Any]] | None:
+    config_path = Path(args.config)
+    generation = config.generation
+    if generation is None:
+        if args.dry_run:
+            print("pre-flight: no paid calls")
+            return None
+        pipeline = build_pipeline(config, chunks, inputs.gold)
+        run_id, run_dir = start_run(settings.runs_dir, config)
+        metrics = await run_eval(
+            config, config_path, inputs, pipeline, run_dir, settings.concurrency
+        )
+        return run_id, run_dir, metrics
+    tracer = build_tracer(settings)
+    try:
+        async with build_gateway(settings) as gateway:
+            pipeline = build_pipeline(config, chunks, inputs.gold, gateway=gateway, tracer=tracer)
+            report = gateway.preflight(
+                Category.GENERATION,
+                pipeline.planned_bodies(inputs.queries),
+                approved_usd=args.approve_usd,
+            )
+            print(
+                f"pre-flight: {report.calls} calls, {report.cached_calls} cached, "
+                f"estimate ${report.estimate_usd:.4f} (upper bound: full max_tokens output)"
+            )
+            if args.dry_run:
+                print("dry run: nothing sent")
+                return None
+            run_id, run_dir = start_run(settings.runs_dir, config)
+            gateway.bind_run(run_id)
+            metrics = await run_eval(
+                config,
+                config_path,
+                inputs,
+                pipeline,
+                run_dir,
+                settings.concurrency,
+                _generation_manifest(generation, report),
+            )
+            return run_id, run_dir, metrics
+    finally:
+        tracer.close()
+
+
+def _print_answers(answers: dict[str, Any]) -> None:
+    print(
+        f"  answer accuracy   {format_accuracy(answers)}; "
+        f"false abstentions {_ratio(answers['false_abstention_rate'])}"
+    )
+    for name, block in answers["by_type"].items():
+        if block["answerable"]:
+            print(f"  {name:17} n={block['answerable']:4}  accuracy {format_accuracy(block)}")
+        else:
+            print(
+                f"  {name:17} n={block['null']:4}  correct abstentions "
+                f"{_ratio(block['abstention_recall'])}"
+            )
+
+
+def _ratio(value: float | None) -> str:
+    return "-" if value is None else f"{value:.3f}"
+
+
 def _eval(args: argparse.Namespace) -> int:
     settings = get_settings()
-    config_path = Path(args.config)
-    config = load_config(config_path)
+    config = load_config(Path(args.config))
     inputs, set_dir = load_run_inputs(
         settings.data_dir,
         config.chunkset,
         Split(args.split),
         allow_test=settings.allow_test_split,
     )
-    pipeline = build_pipeline(config, load_chunks(set_dir), inputs.gold)
-    run_id, run_dir, metrics = asyncio.run(
-        run_eval(config, config_path, inputs, pipeline, settings.runs_dir, settings.concurrency)
-    )
+    outcome = asyncio.run(_run_eval(args, settings, config, inputs, load_chunks(set_dir)))
+    if outcome is None:
+        return 0
+    run_id, run_dir, metrics = outcome
     retrieval = metrics["retrieval"]
     print(
         f"{config.name} on {args.split}: {metrics['queries']} queries, {metrics['errors']} errors"
@@ -339,6 +435,8 @@ def _eval(args: argparse.Namespace) -> int:
         for name, values in retrieval["by_type"].items():
             headline = _with_ci(values["doc_complete@10"])
             print(f"  {name:17} n={values['n']:4}  doc_complete@10 {headline}")
+    if metrics["answers"]:
+        _print_answers(metrics["answers"])
     print(f"  cost ${metrics['cost_usd']:.6f}")
     print(f"run_id {run_id} -> {run_dir}")
     return 1 if metrics["errors"] else 0
@@ -453,6 +551,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[str(s) for s in Split],
         default=str(Split.SMOKE),
         help="query split (test is refused unless HOPTRACE_ALLOW_TEST_SPLIT=1)",
+    )
+    run.add_argument(
+        "--approve-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="allow a paid run whose pre-flight estimate exceeds $0.25, up to this amount",
+    )
+    run.add_argument(
+        "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
     )
     run.set_defaults(func=_eval)
     compare = sub.add_parser("compare", help="paired comparison of two eval runs (b vs a)")

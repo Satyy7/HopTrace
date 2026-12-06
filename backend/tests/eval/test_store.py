@@ -8,7 +8,7 @@ from app.data.multihop import Query, load_dataset
 from app.eval.config import OracleRetrieval, RunConfig
 from app.eval.pipelines import QueryOutput
 from app.eval.retrieval import metric_names, query_metrics
-from app.eval.runner import RunInputs, run_eval
+from app.eval.runner import RunInputs, run_eval, start_run
 from app.eval.store import RunStore
 
 
@@ -34,7 +34,8 @@ def _write_run(
         name=name, chunkset="chunks-0123456789ab", retrieval=OracleRetrieval(kind="oracle")
     )
     inputs = RunInputs(queries, gold, split, "s" * 64, {"corpus.json": "c"})
-    run_id, _, _ = asyncio.run(run_eval(config, Path("c.toml"), inputs, pipeline, runs_dir, 2))
+    run_id, run_dir = start_run(runs_dir, config)
+    asyncio.run(run_eval(config, Path("c.toml"), inputs, pipeline, run_dir, 2))
     return run_id
 
 

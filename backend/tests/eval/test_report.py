@@ -11,7 +11,7 @@ from app.eval.compare import IncomparableRunsError, RunNotFoundError
 from app.eval.config import OracleRetrieval, RunConfig
 from app.eval.pipelines import QueryOutput
 from app.eval.report import DIRTY, PARTIAL, render_report, select_runs
-from app.eval.runner import RunInputs, run_eval
+from app.eval.runner import RunInputs, run_eval, start_run
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
@@ -62,9 +62,8 @@ def make_run(toy_raw: Path, runs_dir: Path):
             retrieval=OracleRetrieval(kind="oracle"),
         )
         inputs = RunInputs(queries, gold, split, split_sha, {"corpus.json": "c"})
-        run_id, run_dir, _ = asyncio.run(
-            run_eval(config, Path("c.toml"), inputs, pipeline, runs_dir, 2)
-        )
+        run_id, run_dir = start_run(runs_dir, config)
+        asyncio.run(run_eval(config, Path("c.toml"), inputs, pipeline, run_dir, 2))
         manifest_path = run_dir / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["git_dirty"] = dirty

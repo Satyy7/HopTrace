@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -226,13 +227,26 @@ def test_preflight_counts_cached_calls_as_free(stores: tuple[ResponseCache, Ledg
     assert report.estimate_usd == pytest.approx((10 + 4) * 3e-8 + 10 * 1.3e-7)
 
 
+def test_bind_run_tags_later_ledger_entries_once(
+    stores: tuple[ResponseCache, Ledger], tmp_path: Path
+) -> None:
+    gw = make_gateway(FakeOpenRouter(ok(chat_response())), stores)
+    gw.bind_run("closed-book-20260101T000000Z")
+    asyncio.run(gw.chat(Category.GENERATION, BODY))
+    with pytest.raises(RuntimeError, match="already bound"):
+        gw.bind_run("other")
+    con = sqlite3.connect(tmp_path / "l.sqlite")
+    assert con.execute("SELECT run_id FROM calls").fetchall() == [("closed-book-20260101T000000Z",)]
+    con.close()
+
+
 def test_preflight_over_threshold_needs_matching_approval(
     stores: tuple[ResponseCache, Ledger],
 ) -> None:
     prices = PriceSnapshot("t", {GENERATOR.model: Price(0.0, 1e-3, 0.0, "alibaba")})
     gw = make_gateway(FakeOpenRouter(ok(chat_response())), stores, prices=prices)
     big = [chat_body(GENERATOR, [{"role": "user", "content": "q"}], max_tokens=300)]  # ~$0.30
-    with pytest.raises(RunApprovalRequiredError):
+    with pytest.raises(RunApprovalRequiredError, match="--approve-usd"):
         gw.preflight(Category.GENERATION, big)
     with pytest.raises(RunApprovalRequiredError):
         gw.preflight(Category.GENERATION, big, approved_usd=0.29)

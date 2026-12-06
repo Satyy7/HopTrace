@@ -1,0 +1,10 @@
+name = "closed-book"
+description = "No retrieval: the generator answers from its own knowledge. Every RAG gain is read against this."
+chunkset = "chunks-491bf7d86cf6"
+
+[retrieval]
+kind = "none"
+
+[generation]
+prompt = "closed-book-v1"
+max_tokens = 64
