@@ -38,6 +38,14 @@ class Chunk:
     text: str
 
 
+def doc_id_of(chunk_id: str) -> str:
+    """Return the document ID of a ``<doc_id>:<position>`` chunk ID."""
+    doc_id, sep, position = chunk_id.rpartition(":")
+    if not sep or not doc_id or not position.isdigit():
+        raise ValueError(f"not a chunk ID: {chunk_id!r}")
+    return doc_id
+
+
 def tokenizer_file(models_dir: Path) -> Path:
     """Path of the local embedder's ``tokenizer.json``, so chunk token counts match it."""
     return resolve_snapshot(models_dir, LOCAL_EMBEDDER) / "tokenizer.json"
