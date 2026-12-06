@@ -2,16 +2,19 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from app.data.multihop import load_dataset
-from app.eval.config import Generation, NoRetrieval, OracleRetrieval, RunConfig
-from app.eval.pipelines import ClosedBookPipeline, build_pipeline
+from app.eval.config import DenseRetrieval, Generation, NoRetrieval, OracleRetrieval, RunConfig
+from app.eval.pipelines import ClosedBookPipeline, DenseInputs, build_pipeline
 from app.gateway.budget import Category
 from app.gateway.client import CallResult
 from app.gateway.models import GENERATOR
 from app.gateway.tracing import Tracer
 from app.generation.prompts import CLOSED_BOOK_V1
+from app.retrieval.index import DenseIndex
+from app.retrieval.qdrant import QdrantStore
 
 OFF = Tracer(client=None, quota=None, project="test")
 
@@ -72,3 +75,29 @@ def test_free_pipelines_plan_no_paid_calls(toy_raw: Path) -> None:
 def test_generating_pipeline_needs_a_gateway() -> None:
     with pytest.raises(ValueError, match="pass a gateway and tracer"):
         build_pipeline(_config(), [], {})
+
+
+def test_dense_pipeline_returns_nearest_chunks(toy_raw: Path, fake_qdrant, hash_embedder) -> None:
+    query = load_dataset(toy_raw).queries[0]
+    chunk_ids = [f"d-a:{i:03d}" for i in range(6)]
+    vectors = hash_embedder.embed_documents([f"t{i}" for i in range(6)])
+    index = DenseIndex("idx-0123456789ab", Path("unused"), chunk_ids, vectors, {})
+    config = RunConfig(
+        name="dense",
+        chunkset="chunks-0123456789ab",
+        retrieval_depth=3,
+        retrieval=DenseRetrieval(kind="dense"),
+    )
+
+    async def scenario() -> tuple[str, ...] | None:
+        async with QdrantStore("http://q.test", transport=httpx2.MockTransport(fake_qdrant)) as s:
+            await s.load(index)
+            dense = DenseInputs(s, index.index_id, {query.qid: vectors[4]})
+            pipeline = build_pipeline(config, [], {}, dense=dense)
+            assert pipeline.planned_bodies([query]) == []
+            return (await pipeline.run(query)).chunk_ids
+
+    ranked = asyncio.run(scenario())
+    assert ranked is not None and len(ranked) == 3 and ranked[0] == "d-a:004"
+    with pytest.raises(ValueError, match="pass the dense inputs"):
+        build_pipeline(config, [], {})

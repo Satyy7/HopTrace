@@ -28,13 +28,22 @@ class RandomRetrieval(_Strict):
     seed: int = 0
 
 
+class DenseRetrieval(_Strict):
+    """Embeds the query and returns the nearest chunks from the content-hashed index."""
+
+    kind: Literal["dense"]
+    embedder: Literal["bge-base-en-v1.5"] = "bge-base-en-v1.5"
+
+
 class NoRetrieval(_Strict):
     """Retrieves nothing: the generator answers closed-book."""
 
     kind: Literal["none"]
 
 
-Retrieval = Annotated[OracleRetrieval | RandomRetrieval | NoRetrieval, Field(discriminator="kind")]
+Retrieval = Annotated[
+    OracleRetrieval | RandomRetrieval | DenseRetrieval | NoRetrieval, Field(discriminator="kind")
+]
 
 
 class Generation(_Strict):

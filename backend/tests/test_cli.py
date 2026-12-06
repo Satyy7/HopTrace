@@ -19,6 +19,7 @@ from app.gateway.pricing import Price, PriceSnapshot
 from app.gateway.tracing import Tracer
 from app.generation.prompts import CLOSED_BOOK_V1
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER
+from app.retrieval.qdrant import QdrantStore
 
 
 @pytest.fixture(autouse=True)
@@ -418,6 +419,86 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     # A rerun is served from the cache: free, and the pre-flight says so.
     assert main([*eval_args, "--dry-run"]) == 0
     assert "pre-flight: 4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
+
+
+def test_index_then_dense_eval_on_toy_data(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_qdrant,
+    hash_embedder,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    monkeypatch.setattr("app.cli.resolve_snapshot", lambda models_dir, repo: Path("rev-test"))
+    monkeypatch.setattr("app.cli.LocalEmbedder", lambda models_dir: hash_embedder)
+    monkeypatch.setattr(
+        "app.cli.QdrantStore",
+        lambda url: QdrantStore(url, transport=httpx2.MockTransport(fake_qdrant)),
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    config = tmp_path / "dense-bge.toml"
+    config.write_text(
+        f'name = "dense-bge"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "dense"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    # Evaluating before the index exists says how to build it.
+    assert main(["eval", str(config), "--split", "dev"]) == 2
+    assert "run: uv run hoptrace index" in capsys.readouterr().err
+
+    assert main(["index", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "embedding" in out and ": built at" in out and ": loaded" in out
+    assert main(["index", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "already built" in out and "already loaded" in out
+    assert len(list((tmp_path / "runs" / "index").glob("index-*.json"))) == 2
+
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "dense-bge on dev: 4 queries, 0 errors" in out and "doc_complete@10" in out
+    [run_dir] = (tmp_path / "runs" / "eval").iterdir()
+    index = json.loads((run_dir / "manifest.json").read_text("utf-8"))["index"]
+    assert index["id"].startswith("idx-") and index["model_revision"] == "rev-test"
+    assert index["exact_search"] is True
+
+    oracle = tmp_path / "oracle.toml"
+    oracle.write_text(
+        f'name = "oracle"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "oracle"\n',
+        encoding="utf-8",
+    )
+    assert main(["index", str(oracle)]) == 2
+    assert "does not use dense retrieval" in capsys.readouterr().err
+
+
+def test_models_dir_is_required_for_dense_configs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=tmp_path))
+    config = tmp_path / "dense.toml"
+    config.write_text(
+        'name = "dense"\nchunkset = "chunks-0123456789ab"\n[retrieval]\nkind = "dense"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.cli.load_chunks", lambda path: [])
+    monkeypatch.setattr("app.cli.chunkset_dir", lambda root, set_id: tmp_path)
+    assert main(["index", str(config)]) == 2
+    assert "HOPTRACE_MODELS_DIR is not set" in capsys.readouterr().err
 
 
 def test_eval_dry_run_of_a_free_config(

@@ -5,15 +5,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import numpy as np
+
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
 from app.data.multihop import Query
-from app.eval.config import NoRetrieval, OracleRetrieval, RandomRetrieval, RunConfig
+from app.eval.config import (
+    DenseRetrieval,
+    NoRetrieval,
+    OracleRetrieval,
+    RandomRetrieval,
+    RunConfig,
+)
 from app.gateway.budget import Category
 from app.gateway.client import Gateway
 from app.gateway.models import GENERATOR, chat_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Prompt, get_prompt
+from app.retrieval.qdrant import QdrantStore
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,29 @@ class RandomPipeline(_Free):
         return QueryOutput(tuple(rng.sample(self._chunk_ids, self._depth)), None)
 
 
+@dataclass(frozen=True)
+class DenseInputs:
+    """A loaded Qdrant collection and the split's query vectors (embedded up front, batched)."""
+
+    store: QdrantStore
+    collection: str
+    query_vectors: Mapping[str, np.ndarray]
+
+
+class DensePipeline(_Free):
+    """Returns the ``depth`` chunks nearest to the query vector (exact cosine search)."""
+
+    def __init__(self, dense: DenseInputs, depth: int) -> None:
+        """Search ``dense.collection`` with the precomputed query vectors."""
+        self._dense, self._depth = dense, depth
+
+    async def run(self, query: Query) -> QueryOutput:
+        """Return the nearest chunk IDs, best first."""
+        vector = self._dense.query_vectors[query.qid]
+        hits = await self._dense.store.search(self._dense.collection, vector.tolist(), self._depth)
+        return QueryOutput(tuple(chunk_id for chunk_id, _ in hits), None)
+
+
 class ClosedBookPipeline:
     """Asks the generator with no context: measures what the model already knows.
 
@@ -115,13 +147,21 @@ def build_pipeline(
     *,
     gateway: Gateway | None = None,
     tracer: Tracer | None = None,
+    dense: DenseInputs | None = None,
 ) -> Pipeline:
-    """Instantiate the pipeline a config describes; generating ones need a gateway and tracer."""
+    """Instantiate the pipeline a config describes.
+
+    Generating pipelines need a gateway and tracer; dense retrieval needs ``dense``.
+    """
     match config.retrieval:
         case OracleRetrieval():
             return OraclePipeline(gold, config.retrieval_depth)
         case RandomRetrieval(seed=seed):
             return RandomPipeline([c.chunk_id for c in chunks], config.retrieval_depth, seed)
+        case DenseRetrieval():
+            if dense is None:
+                raise ValueError(f"{config.name} retrieves densely: pass the dense inputs")
+            return DensePipeline(dense, config.retrieval_depth)
         case NoRetrieval():
             if config.generation is None or gateway is None or tracer is None:
                 raise ValueError(f"{config.name} generates answers: pass a gateway and tracer")

@@ -22,6 +22,7 @@ uv run hoptrace data download # MultiHop-RAG at a pinned revision, SHA-256 verif
 uv run hoptrace data validate # integrity checks, per-type stats, samples -> runs/data/
 uv run hoptrace data chunk    # content-hashed chunk set + chunk-level gold
 uv run hoptrace data split    # stratified dev/test/smoke splits (test is locked)
+uv run hoptrace index configs/dense-bge.toml          # embed chunks on CPU -> Qdrant (once)
 uv run hoptrace eval configs/random.toml --split dev   # -> runs/eval/<run_id>/
 uv run hoptrace eval configs/closed-book.toml --dry-run # paid configs: pre-flight estimate only
 uv run hoptrace compare <run_a> <run_b>                # paired diffs, bootstrap CIs, McNemar

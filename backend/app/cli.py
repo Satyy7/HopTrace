@@ -8,6 +8,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -19,7 +20,13 @@ from app.artifacts import write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
 from app.data.chunking import MAX_TOKENS, Chunk, load_tokenizer, tokenizer_file
-from app.data.chunkset import ChunksetNotFoundError, build_chunkset, chunk_inputs, load_chunks
+from app.data.chunkset import (
+    ChunksetNotFoundError,
+    build_chunkset,
+    chunk_inputs,
+    chunkset_dir,
+    load_chunks,
+)
 from app.data.download import ChecksumError
 from app.data.multihop import Query, load_dataset, validate
 from app.data.splits import (
@@ -39,8 +46,8 @@ from app.eval.compare import (
     find_run,
     format_p_value,
 )
-from app.eval.config import Generation, RunConfig, load_config
-from app.eval.pipelines import build_pipeline
+from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
+from app.eval.pipelines import DenseInputs, build_pipeline
 from app.eval.report import format_accuracy, render_report, select_runs
 from app.eval.runner import (
     DatasetMismatchError,
@@ -60,9 +67,17 @@ from app.gateway.tracing import build_tracer
 from app.generation.prompts import get_prompt
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 from app.retrieval.bench import run_benchmark, write_artifact
-from app.retrieval.local import LocalEmbedder, LocalReranker
+from app.retrieval.index import IndexNotFoundError, build_index, index_id, index_inputs, load_index
+from app.retrieval.local import EMBEDDER_DIM, EMBEDDER_NAME, LocalEmbedder, LocalReranker
+from app.retrieval.qdrant import QdrantError, QdrantStore
 
 Status = Literal["OK", "WARN", "FAIL"]
+
+
+class ModelsDirNotSetError(RuntimeError):
+    """A command needs the local models, but HOPTRACE_MODELS_DIR is not set."""
+
+
 _EXPECTED_ERRORS = (
     BudgetError,
     IncomparableRunsError,
@@ -71,6 +86,9 @@ _EXPECTED_ERRORS = (
     ChunksetNotFoundError,
     DatasetMismatchError,
     LockedSplitError,
+    IndexNotFoundError,
+    ModelsDirNotSetError,
+    QdrantError,
     RunApprovalRequiredError,
     SplitIntegrityError,
 )
@@ -341,6 +359,29 @@ def _generation_manifest(generation: Generation, report: PreflightReport) -> dic
     }
 
 
+def _models_dir(settings: Settings) -> Path:
+    if settings.models_dir is None:
+        raise ModelsDirNotSetError("HOPTRACE_MODELS_DIR is not set; point it at the model cache")
+    return settings.models_dir
+
+
+def _index_inputs(settings: Settings, config: RunConfig) -> dict[str, Any]:
+    revision = resolve_snapshot(_models_dir(settings), LOCAL_EMBEDDER).name
+    return index_inputs(config.chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM)
+
+
+async def _dense_inputs(
+    store: QdrantStore, settings: Settings, config: RunConfig, inputs: RunInputs
+) -> tuple[DenseInputs, dict[str, Any]]:
+    index = load_index(settings.data_dir / "indexes", index_id(_index_inputs(settings, config)))
+    await store.load(index)
+    embedder = LocalEmbedder(_models_dir(settings))
+    vectors = embedder.embed_queries([q.query for q in inputs.queries])
+    qids = [q.qid for q in inputs.queries]
+    dense = DenseInputs(store, index.index_id, dict(zip(qids, vectors, strict=True)))
+    return dense, {"id": index.index_id, **index.manifest["inputs"], "exact_search": True}
+
+
 async def _run_eval(
     args: argparse.Namespace,
     settings: Settings,
@@ -348,22 +389,24 @@ async def _run_eval(
     inputs: RunInputs,
     chunks: Sequence[Chunk],
 ) -> tuple[str, Path, dict[str, Any]] | None:
-    config_path = Path(args.config)
     generation = config.generation
-    if generation is None:
-        if args.dry_run:
-            print("pre-flight: no paid calls")
-            return None
-        pipeline = build_pipeline(config, chunks, inputs.gold)
-        run_id, run_dir = start_run(settings.runs_dir, config)
-        metrics = await run_eval(
-            config, config_path, inputs, pipeline, run_dir, settings.concurrency
+    if generation is None and args.dry_run:
+        print("pre-flight: no paid calls")
+        return None
+    async with AsyncExitStack() as stack:
+        extra: dict[str, Any] = {}
+        dense = gateway = tracer = None
+        if isinstance(config.retrieval, DenseRetrieval):
+            store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
+            dense, extra["index"] = await _dense_inputs(store, settings, config, inputs)
+        if generation is not None:
+            tracer = build_tracer(settings)
+            stack.callback(tracer.close)
+            gateway = await stack.enter_async_context(build_gateway(settings))
+        pipeline = build_pipeline(
+            config, chunks, inputs.gold, gateway=gateway, tracer=tracer, dense=dense
         )
-        return run_id, run_dir, metrics
-    tracer = build_tracer(settings)
-    try:
-        async with build_gateway(settings) as gateway:
-            pipeline = build_pipeline(config, chunks, inputs.gold, gateway=gateway, tracer=tracer)
+        if gateway is not None and generation is not None:
             report = gateway.preflight(
                 Category.GENERATION,
                 pipeline.planned_bodies(inputs.queries),
@@ -376,20 +419,47 @@ async def _run_eval(
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None
-            run_id, run_dir = start_run(settings.runs_dir, config)
+            extra |= _generation_manifest(generation, report)
+        run_id, run_dir = start_run(settings.runs_dir, config)
+        if gateway is not None:
             gateway.bind_run(run_id)
-            metrics = await run_eval(
-                config,
-                config_path,
-                inputs,
-                pipeline,
-                run_dir,
-                settings.concurrency,
-                _generation_manifest(generation, report),
-            )
-            return run_id, run_dir, metrics
-    finally:
-        tracer.close()
+        metrics = await run_eval(
+            config, Path(args.config), inputs, pipeline, run_dir, settings.concurrency, extra
+        )
+        return run_id, run_dir, metrics
+
+
+def _index(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    config = load_config(Path(args.config))
+    if not isinstance(config.retrieval, DenseRetrieval):
+        print(f"error: {args.config} does not use dense retrieval", file=sys.stderr)
+        return 2
+    chunks = load_chunks(chunkset_dir(settings.data_dir / "processed", config.chunkset))
+    inputs = _index_inputs(settings, config)
+    root = settings.data_dir / "indexes"
+    target = index_id(inputs)
+    if not (root / target / "manifest.json").is_file():
+        print(f"embedding {len(chunks)} chunks into {target} (local CPU, one-time)")
+    embedder = LocalEmbedder(_models_dir(settings))
+
+    def progress(done: int, total: int) -> None:
+        print(f"  {done}/{total} chunks", flush=True)
+
+    idx, path, built = build_index(chunks, embedder, root, inputs, progress)
+    index = load_index(root, idx)
+
+    async def load() -> bool:
+        async with QdrantStore(settings.qdrant_url) as store:
+            return await store.load(index)
+
+    uploaded = asyncio.run(load())
+    print(f"{idx}: {'built' if built else 'already built'} at {path}")
+    print(f"  Qdrant collection {idx}: {'loaded' if uploaded else 'already loaded'}")
+    payload = {"index": index.manifest, "built": built, "qdrant_loaded": uploaded}
+    run_id, artifact = write_run_artifact(settings.runs_dir, "index", "index", payload)
+    print(f"run_id {run_id} -> {artifact}")
+    return 0
 
 
 def _print_answers(answers: dict[str, Any]) -> None:
@@ -563,6 +633,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
     )
     run.set_defaults(func=_eval)
+    index = sub.add_parser(
+        "index", help="embed the chunk set locally and load it into Qdrant (if missing)"
+    )
+    index.add_argument("config", help="a dense-retrieval run config, e.g. configs/dense-bge.toml")
+    index.set_defaults(func=_index)
     compare = sub.add_parser("compare", help="paired comparison of two eval runs (b vs a)")
     compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")
     compare.add_argument("run_b", help="candidate run_id")

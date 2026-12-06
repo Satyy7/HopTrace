@@ -1,9 +1,12 @@
 import copy
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx2
+import numpy as np
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -133,3 +136,72 @@ def word_tokenizer_file(tmp_path: Path) -> Path:
     path = tmp_path / "tokenizer.json"
     tokenizer.save(str(path))
     return path
+
+
+class HashEmbedder:
+    """Deterministic unit vectors seeded by each text's SHA-256: equal texts, equal vectors."""
+
+    def __init__(self, dim: int = 768) -> None:
+        self.dim = dim
+        self.calls = 0
+
+    def _vector(self, text: str) -> np.ndarray:
+        seed = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:8], 16)
+        vector = np.random.default_rng(seed).normal(size=self.dim)
+        return (vector / np.linalg.norm(vector)).astype(np.float32)
+
+    def embed_documents(self, texts: Sequence[str], batch_size: int = 32) -> np.ndarray:
+        self.calls += 1
+        return np.stack([self._vector(t) for t in texts])
+
+    def embed_queries(self, queries: Sequence[str], batch_size: int = 32) -> np.ndarray:
+        return self.embed_documents(queries)
+
+
+class FakeQdrant:
+    """In-memory stand-in for the four Qdrant REST endpoints the store uses."""
+
+    def __init__(self) -> None:
+        self.collections: dict[str, dict[str, Any]] = {}
+        self.requests: list[tuple[str, str, Any]] = []
+
+    @staticmethod
+    def _ok(result: Any, status: int = 200) -> httpx2.Response:
+        return httpx2.Response(status, json={"result": result, "status": "ok"})
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        _, name, *rest = request.url.path.strip("/").split("/")
+        collection = self.collections.get(name)
+        if not rest and request.method == "PUT":
+            vectors = body["vectors"]
+            self.collections[name] = {**vectors, "points": {}}
+            return self._ok(True)
+        if collection is None:
+            return httpx2.Response(404, json={"status": {"error": f"Not found: {name}"}})
+        if not rest:
+            params = {"size": collection["size"], "distance": collection["distance"]}
+            return self._ok({"config": {"params": {"vectors": params}}})
+        if rest == ["points"]:
+            for point in body["points"]:
+                collection["points"][point["id"]] = (point["vector"], point["payload"])
+            return self._ok({"status": "completed"})
+        if rest == ["points", "count"]:
+            return self._ok({"count": len(collection["points"])})
+        query = np.asarray(body["query"])
+        scored = sorted(
+            ((float(np.dot(query, v)), i, p) for i, (v, p) in collection["points"].items()),
+            key=lambda x: (-x[0], x[1]),
+        )[: body["limit"]]
+        return self._ok({"points": [{"id": i, "score": s, "payload": p} for s, i, p in scored]})
+
+
+@pytest.fixture
+def fake_qdrant() -> FakeQdrant:
+    return FakeQdrant()
+
+
+@pytest.fixture
+def hash_embedder() -> HashEmbedder:
+    return HashEmbedder()
