@@ -420,6 +420,32 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     assert main([*eval_args, "--dry-run"]) == 0
     assert "pre-flight: 4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
 
+    # Closed-book runs have no context to diagnose.
+    assert main(["failures", run_dir.name]) == 2
+    assert "does not put retrieved chunks in a prompt" in capsys.readouterr().err
+
+    # A RAG run (oracle retrieval, so every fact is shown) is diagnosed per query.
+    rag = tmp_path / "oracle-rag.toml"
+    rag.write_text(
+        f'name = "oracle-rag"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "oracle"\n'
+        '[generation]\nprompt = "rag-v1"\ncontext_k = 5\n',
+        encoding="utf-8",
+    )
+    assert main(["eval", str(rag), "--split", "dev"]) == 0
+    [rag_dir] = (tmp_path / "runs" / "eval").glob("oracle-rag-*")
+    assert "[1] " in sent[-1]["messages"][1]["content"]  # excerpts reached the prompt
+    capsys.readouterr()
+    assert main(["failures", rag_dir.name]) == 0
+    out = capsys.readouterr().out
+    assert f"{rag_dir.name}: " in out and "queries" in out and "evidence = facts in top 5" in out
+    [artifact] = (tmp_path / "runs" / "failures").glob("failures-*.json")
+    payload = json.loads(artifact.read_text("utf-8"))
+    assert payload["eval_run_id"] == rag_dir.name and len(payload["diagnoses"]) == 4
+    # With every fact shown, no failure can be blamed on retrieval.
+    assert not {"wrong_source", "retrieval_miss", "partial_evidence"} & set(
+        payload["distribution"]["outcomes"]
+    )
+
 
 def test_index_then_dense_eval_on_toy_data(
     toy_raw: Path,

@@ -47,6 +47,7 @@ from app.eval.compare import (
     format_p_value,
 )
 from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
+from app.eval.failures import NotDiagnosableError, diagnose_run
 from app.eval.pipelines import DenseInputs, build_pipeline
 from app.eval.report import format_accuracy, render_report, select_runs
 from app.eval.runner import (
@@ -88,6 +89,7 @@ _EXPECTED_ERRORS = (
     LockedSplitError,
     IndexNotFoundError,
     ModelsDirNotSetError,
+    NotDiagnosableError,
     QdrantError,
     RunApprovalRequiredError,
     SplitIntegrityError,
@@ -579,6 +581,32 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _failures(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    run_dir = find_run(settings.runs_dir, args.run_id)
+    payload = diagnose_run(run_dir, settings.data_dir, allow_test=settings.allow_test_split)
+    dist = payload["distribution"]
+    overall = dist["overall"]
+    outcomes = dist["outcomes"]
+    print(
+        f"{args.run_id}: {overall['failures']} failures in {dist['queries']} queries "
+        f"(ok {outcomes.get('ok', 0)}, unscored {outcomes.get('unscored', 0)}, "
+        f"errors {outcomes.get('error', 0)}); evidence = facts in top {payload['context_k']}"
+    )
+    types = list(dist["by_type"])
+    header = "".join(f"{t.removesuffix('_query'):>12}" for t in types)
+    print(f"  {'cause':18} {'n':>4}  {'share of failures':22}{header}")
+    for cause, entry in overall["causes"].items():
+        per_type = "".join(
+            f"{dist['by_type'][t]['causes'].get(cause, {}).get('n', 0):>12}" for t in types
+        )
+        print(f"  {cause:18} {entry['n']:>4}  {_with_ci(entry):22}{per_type}")
+    print("  flags: " + ", ".join(f"{k} {v}" for k, v in dist["flags"].items()))
+    run_id, path = write_run_artifact(settings.runs_dir, "failures", "failures", payload)
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -653,6 +681,11 @@ def build_parser() -> argparse.ArgumentParser:
     runs.add_argument("--split", choices=[str(s) for s in Split], default=None)
     runs.add_argument("--metric", choices=METRICS, default="doc_complete@10")
     runs.set_defaults(func=_runs)
+    failures = sub.add_parser(
+        "failures", help="classify each failed query of a RAG run by primary cause"
+    )
+    failures.add_argument("run_id", help="eval run that retrieves and generates")
+    failures.set_defaults(func=_failures)
     report = sub.add_parser(
         "report", help="write a markdown table of all runs on a split to runs/reports/"
     )
