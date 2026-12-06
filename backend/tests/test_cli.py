@@ -6,7 +6,7 @@ import pytest
 
 from app.cli import main, run_checks
 from app.config import Settings
-from app.data.splits import SplitIntegrityError, make_splits
+from app.data.splits import make_splits
 from app.gateway.pricing import Price, PriceSnapshot
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER
 
@@ -243,11 +243,56 @@ def test_data_split_writes_then_verifies(
 
 
 def test_data_split_rejects_a_reload_mismatch(
-    toy_raw: Path, monkeypatch: pytest.MonkeyPatch
+    toy_raw: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_dir = toy_raw.parents[1]
     monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_DATA_DIR=data_dir))
     monkeypatch.setattr("app.cli.make_splits", partial(make_splits, smoke_size=1))
     monkeypatch.setattr("app.cli.load_split", lambda split, splits_dir: ["q-other"])
-    with pytest.raises(SplitIntegrityError, match="reloaded split differs"):
-        main(["data", "split"])
+    assert main(["data", "split"]) == 2
+    assert "reloaded split differs" in capsys.readouterr().err
+
+
+def test_eval_end_to_end_on_toy_data(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    config = tmp_path / "oracle.toml"
+    config.write_text(
+        f'name = "oracle"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "oracle"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "oracle on dev: 4 queries, 0 errors" in out
+    assert "doc_complete@10 1.000" in out
+    [run_dir] = (tmp_path / "runs" / "eval").iterdir()
+    assert json.loads((run_dir / "manifest.json").read_text("utf-8"))["chunkset"] == chunkset
+
+    # The test split stays locked; the error is one line, not a traceback.
+    assert main(["eval", str(config), "--split", "test"]) == 2
+    assert "HOPTRACE_ALLOW_TEST_SPLIT=1" in capsys.readouterr().err
+
+    # Raw data that no longer matches the chunk set is refused.
+    corpus = toy_raw / "corpus.json"
+    corpus.write_text(corpus.read_text("utf-8") + " ", encoding="utf-8")
+    assert main(["eval", str(config), "--split", "dev"]) == 2
+    assert "raw dataset differs" in capsys.readouterr().err

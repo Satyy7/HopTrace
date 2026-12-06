@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     )
     # Comma-separated categories explicitly approved to run between 80% and 100% of their cap.
     cap_approvals: str = Field(default="", validation_alias=AliasChoices("HOPTRACE_CAP_APPROVALS"))
+    # The test split is refused unless this is set (HOPTRACE_ALLOW_TEST_SPLIT=1).
+    allow_test_split: bool = Field(
+        default=False, validation_alias=AliasChoices("HOPTRACE_ALLOW_TEST_SPLIT")
+    )
     data_dir: Path = Field(
         default=REPO_ROOT / "data", validation_alias=AliasChoices("HOPTRACE_DATA_DIR")
     )

@@ -115,3 +115,35 @@ def build_chunkset(
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     tmp.rename(target)
     return set_id, target, True
+
+
+class ChunksetNotFoundError(FileNotFoundError):
+    """The requested chunk set has not been built."""
+
+
+def chunkset_dir(root: Path, set_id: str) -> Path:
+    """Return the folder of a built chunk set, or raise with the command that builds it."""
+    path = root / set_id
+    if not (path / "manifest.json").is_file():
+        raise ChunksetNotFoundError(
+            f"{set_id} not found in {root}; run: uv run hoptrace data chunk"
+        )
+    return path
+
+
+def load_chunks(path: Path) -> list[Chunk]:
+    """Read ``chunks.jsonl`` of a chunk set folder."""
+    with (path / "chunks.jsonl").open(encoding="utf-8") as handle:
+        return [Chunk(**json.loads(line)) for line in handle]
+
+
+def load_gold(path: Path) -> dict[str, list[GoldFact]]:
+    """Read ``gold.jsonl`` of a chunk set folder as ``{qid: [GoldFact, ...]}``."""
+    gold = {}
+    with (path / "gold.jsonl").open(encoding="utf-8") as handle:
+        for line in handle:
+            row = json.loads(line)
+            gold[row["qid"]] = [
+                GoldFact(f["fact_index"], f["doc_id"], tuple(f["chunk_ids"])) for f in row["facts"]
+            ]
+    return gold

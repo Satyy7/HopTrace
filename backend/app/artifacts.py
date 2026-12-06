@@ -18,6 +18,29 @@ def git_sha() -> str | None:
     return out.stdout.strip()
 
 
+def git_dirty() -> bool | None:
+    """Return whether tracked files have uncommitted changes, or None outside a git checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(out.stdout.strip())
+
+
+_MAX_SUFFIX = 1000
+
+
+def _run_ids(prefix: str, now: datetime) -> list[str]:
+    base = f"{prefix}-{now:%Y%m%dT%H%M%SZ}"
+    return [base] + [f"{base}-{n}" for n in range(2, _MAX_SUFFIX)]
+
+
 def write_run_artifact(
     runs_dir: Path, kind: str, prefix: str, payload: dict[str, Any]
 ) -> tuple[str, Path]:
@@ -27,12 +50,10 @@ def write_run_artifact(
     second is already taken. An existing artifact is never overwritten.
     """
     now = datetime.now(UTC)
-    base = f"{prefix}-{now:%Y%m%dT%H%M%SZ}"
     folder = runs_dir / kind
     folder.mkdir(parents=True, exist_ok=True)
     sha = git_sha()
-    for attempt in range(1, 1000):
-        run_id = base if attempt == 1 else f"{base}-{attempt}"
+    for run_id in _run_ids(prefix, now):
         path = folder / f"{run_id}.json"
         try:
             handle = path.open("x", encoding="utf-8")
@@ -46,4 +67,17 @@ def write_run_artifact(
         with handle:
             json.dump(artifact | payload, handle, indent=2, ensure_ascii=False)
         return run_id, path
-    raise FileExistsError(f"no free run ID for {base} in {folder}")
+    raise FileExistsError(f"no free run ID for {prefix} in {folder}")
+
+
+def create_run_dir(runs_dir: Path, kind: str, prefix: str) -> tuple[str, Path]:
+    """Create a new, empty ``runs/<kind>/<run_id>/`` folder, named like ``write_run_artifact``."""
+    folder = runs_dir / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    for run_id in _run_ids(prefix, datetime.now(UTC)):
+        try:
+            (folder / run_id).mkdir()
+        except FileExistsError:
+            continue
+        return run_id, folder / run_id
+    raise FileExistsError(f"no free run ID for {prefix} in {folder}")

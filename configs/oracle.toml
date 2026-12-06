@@ -1,0 +1,7 @@
+name = "oracle"
+description = "Retrieves exactly the gold chunks; every retrieval metric must be 1.0."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "oracle"

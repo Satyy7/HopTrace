@@ -4,7 +4,16 @@ from pathlib import Path
 import pytest
 
 from app.data.chunking import load_tokenizer
-from app.data.chunkset import GoldMappingError, build_chunkset, chunk_inputs, chunkset_id
+from app.data.chunkset import (
+    ChunksetNotFoundError,
+    GoldMappingError,
+    build_chunkset,
+    chunk_inputs,
+    chunkset_dir,
+    chunkset_id,
+    load_chunks,
+    load_gold,
+)
 from app.data.multihop import load_dataset
 
 
@@ -68,3 +77,20 @@ def test_fact_without_gold_chunk_aborts_the_build(
     with pytest.raises(GoldMappingError, match="no gold chunk"):
         build_chunkset(dataset, tok, tmp_path, _inputs(max_tokens=2))
     assert not any(p.name.startswith("chunks-") for p in tmp_path.iterdir())
+
+
+def test_loaders_round_trip_and_missing_set_hint(
+    toy_raw: Path, word_tokenizer_file: Path, tmp_path: Path
+) -> None:
+    dataset = load_dataset(toy_raw)
+    set_id, path, _ = build_chunkset(
+        dataset, load_tokenizer(word_tokenizer_file), tmp_path, _inputs()
+    )
+    assert chunkset_dir(tmp_path, set_id) == path
+    chunks = load_chunks(path)
+    assert chunks[0].chunk_id.endswith(":000") and chunks[0].text
+    gold = load_gold(path)
+    assert set(gold) == {q.qid for q in dataset.queries}
+    assert all(isinstance(f.chunk_ids, tuple) for facts in gold.values() for f in facts)
+    with pytest.raises(ChunksetNotFoundError, match="hoptrace data chunk"):
+        chunkset_dir(tmp_path, "chunks-000000000000")

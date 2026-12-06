@@ -1,0 +1,8 @@
+name = "random"
+description = "Retrieves 50 chunks uniformly at random (seeded per query); the floor."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "random"
+seed = 0

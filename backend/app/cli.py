@@ -18,9 +18,11 @@ from app.artifacts import write_run_artifact
 from app.config import Settings, get_settings
 from app.data import download
 from app.data.chunking import MAX_TOKENS, load_tokenizer, tokenizer_file
-from app.data.chunkset import build_chunkset, chunk_inputs
+from app.data.chunkset import ChunksetNotFoundError, build_chunkset, chunk_inputs, load_chunks
+from app.data.download import ChecksumError
 from app.data.multihop import Query, load_dataset, validate
 from app.data.splits import (
+    LockedSplitError,
     Split,
     SplitIntegrityError,
     load_split,
@@ -29,7 +31,10 @@ from app.data.splits import (
     write_splits,
 )
 from app.data.stats import dataset_stats, sample_queries
-from app.gateway.budget import CAPS_USD, HARD_STOP_USD
+from app.eval.config import load_config
+from app.eval.pipelines import build_pipeline
+from app.eval.runner import DatasetMismatchError, load_run_inputs, run_eval
+from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError
 from app.gateway.client import build_gateway
 from app.gateway.ledger import Ledger
 from app.gateway.models import APPROVED
@@ -41,6 +46,14 @@ from app.retrieval.bench import run_benchmark, write_artifact
 from app.retrieval.local import LocalEmbedder, LocalReranker
 
 Status = Literal["OK", "WARN", "FAIL"]
+_EXPECTED_ERRORS = (
+    BudgetError,
+    ChecksumError,
+    ChunksetNotFoundError,
+    DatasetMismatchError,
+    LockedSplitError,
+    SplitIntegrityError,
+)
 
 
 def probe_qdrant(url: str, timeout: float = 3.0) -> tuple[Status, str]:
@@ -284,6 +297,39 @@ def _data_split(_: argparse.Namespace) -> int:
     return 0
 
 
+def _eval(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    config_path = Path(args.config)
+    config = load_config(config_path)
+    inputs, set_dir = load_run_inputs(
+        settings.data_dir,
+        config.chunkset,
+        Split(args.split),
+        allow_test=settings.allow_test_split,
+    )
+    pipeline = build_pipeline(config, load_chunks(set_dir), inputs.gold)
+    run_id, run_dir, metrics = asyncio.run(
+        run_eval(config, config_path, inputs, pipeline, settings.runs_dir, settings.concurrency)
+    )
+    retrieval = metrics["retrieval"]
+    print(
+        f"{config.name} on {args.split}: {metrics['queries']} queries, {metrics['errors']} errors"
+    )
+    if retrieval["overall"]:
+        overall = retrieval["overall"]
+        print(
+            f"  doc_complete@10 {overall['doc_complete@10']:.3f} | "
+            f"doc_recall@10 {overall['doc_recall@10']:.3f} | "
+            f"chunk_complete@10 {overall['chunk_complete@10']:.3f} | "
+            f"doc_mrr {overall['doc_mrr']:.3f}"
+        )
+        for name, values in retrieval["by_type"].items():
+            print(f"  {name:17} n={values['n']:4}  doc_complete@10 {values['doc_complete@10']:.3f}")
+    print(f"  cost ${metrics['cost_usd']:.6f}")
+    print(f"run_id {run_id} -> {run_dir}")
+    return 1 if metrics["errors"] else 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -324,13 +370,29 @@ def build_parser() -> argparse.ArgumentParser:
     data_sub.add_parser(
         "split", help="write the dev/test/smoke splits and hashes (or verify existing ones)"
     ).set_defaults(func=_data_split)
+    run = sub.add_parser(
+        "eval", help="evaluate a run config on a split (writes runs/eval/<run_id>/)"
+    )
+    run.add_argument("config", help="path to a TOML run config, e.g. configs/oracle.toml")
+    run.add_argument(
+        "--split",
+        choices=[str(s) for s in Split],
+        default=str(Split.SMOKE),
+        help="query split (test is refused unless HOPTRACE_ALLOW_TEST_SPLIT=1)",
+    )
+    run.set_defaults(func=_eval)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse ``argv`` and run the chosen subcommand; return the exit code."""
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except _EXPECTED_ERRORS as exc:
+        # Known, actionable failures get one line saying what to do instead of a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

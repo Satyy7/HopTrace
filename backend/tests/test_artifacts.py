@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from app import artifacts
-from app.artifacts import git_sha, write_run_artifact
+from app.artifacts import create_run_dir, git_dirty, git_sha, write_run_artifact
 
 
 def test_artifact_has_run_id_timestamp_and_payload(tmp_path: Path) -> None:
@@ -59,3 +59,43 @@ def test_git_sha_is_none_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(subprocess, "run", missing)
     assert git_sha() is None
+
+
+def test_run_dirs_are_new_and_suffixed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_id, first = create_run_dir(tmp_path, "eval", "cfg")
+    assert first.is_dir() and not any(first.iterdir())
+    monkeypatch.setattr(artifacts, "datetime", _FrozenClock(first.with_suffix(".json")))
+    second_id, _ = create_run_dir(tmp_path, "eval", "cfg")
+    assert second_id == f"{first_id}-2"
+
+
+def test_run_dir_gives_up_when_every_suffix_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_mkdir = Path.mkdir
+
+    def always_taken(self: Path, *args: object, **kwargs: object) -> None:
+        if kwargs.get("exist_ok"):  # the parent runs/eval folder may be created
+            return real_mkdir(self, *args, **kwargs)
+        raise FileExistsError(self)
+
+    monkeypatch.setattr(Path, "mkdir", always_taken)
+    with pytest.raises(FileExistsError, match="no free run ID"):
+        create_run_dir(tmp_path, "eval", "x")
+
+
+def test_git_dirty_reports_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Done:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Done(" M file.py\n"))
+    assert git_dirty() is True
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Done(""))
+    assert git_dirty() is False
+
+    def missing(*args: object, **kwargs: object) -> None:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    assert git_dirty() is None

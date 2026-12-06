@@ -7,8 +7,8 @@
 - Each split is a text file of sorted qids. Its SHA-256 lives next to it in
   ``<split>.txt.sha256`` (the only split files under version control), so any change to a
   split is detected on load.
-- The test split is locked: ``load_split`` refuses it unless ``allow_test=True`` is passed,
-  which is reserved for the final evaluation.
+- The test split is locked: ``load_split`` refuses it unless ``allow_test=True`` is passed.
+  The CLI passes it only when ``HOPTRACE_ALLOW_TEST_SPLIT=1`` is set, for the final evaluation.
 """
 
 import hashlib
@@ -133,7 +133,7 @@ def load_split(split: Split, splits_dir: Path, *, allow_test: bool = False) -> l
     """Return the qids of ``split`` after checking them against the committed hash."""
     if split is Split.TEST and not allow_test:
         raise LockedSplitError(
-            "the test split is locked; pass allow_test=True only for the final evaluation"
+            "test split locked; set HOPTRACE_ALLOW_TEST_SPLIT=1 for the final evaluation only"
         )
     path, hash_path = _paths(splits_dir, split)
     if not path.exists() or not hash_path.exists():
