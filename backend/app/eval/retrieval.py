@@ -82,6 +82,21 @@ def facts_covered_at_k(chunk_ranking: Sequence[str], facts: Sequence[GoldFact], 
     return sum(bool(top.intersection(fact.chunk_ids)) for fact in facts)
 
 
+def metric_names(ks: Sequence[int] = KS) -> list[str]:
+    """Keys of ``query_metrics`` output, in order."""
+    per_k = [
+        f"{level}_{kind}@{k}"
+        for k in ks
+        for level, kind in (
+            ("doc", "recall"),
+            ("doc", "complete"),
+            ("chunk", "recall"),
+            ("chunk", "complete"),
+        )
+    ]
+    return [*per_k, "doc_mrr", "chunk_mrr", f"doc_ndcg@{NDCG_K}", f"chunk_ndcg@{NDCG_K}"]
+
+
 def query_metrics(
     chunk_ranking: Sequence[str], facts: Sequence[GoldFact], ks: Sequence[int] = KS
 ) -> dict[str, float]:

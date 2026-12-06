@@ -341,3 +341,33 @@ def test_diff_line_never_prints_an_underflowed_p_value_as_zero() -> None:
     line = _diff_line("doc_complete@10", entry | {"only_a": 0, "only_b": 1578})
     assert "McNemar p=<1e-300 (0 vs 1578)" in line
     assert "p=0 " not in line
+
+
+def test_runs_lists_runs_or_says_none(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_RUNS_DIR=tmp_path))
+    assert main(["runs"]) == 0
+    assert "no eval runs yet" in capsys.readouterr().out
+
+    class FakeStore:
+        def __init__(self, runs_dir: Path) -> None:
+            pass
+
+        def __enter__(self) -> "FakeStore":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def runs(self, split: str | None, metric: str) -> list[dict]:
+            row = {"split": "dev", "status": "complete", "git_dirty": False, "errors": 0}
+            return [
+                row | {"run_id": "a-1", "queries": 5, "mean": 0.5},
+                row | {"run_id": "b-1", "queries": 5, "mean": None},
+            ]
+
+    monkeypatch.setattr("app.cli.RunStore", FakeStore)
+    assert main(["runs", "--metric", "doc_mrr"]) == 0
+    out = capsys.readouterr().out
+    assert "doc_mrr" in out and "0.500" in out and out.rstrip().endswith("-")

@@ -35,6 +35,7 @@ from app.eval.compare import IncomparableRunsError, RunNotFoundError, compare_ru
 from app.eval.config import load_config
 from app.eval.pipelines import build_pipeline
 from app.eval.runner import DatasetMismatchError, load_run_inputs, run_eval
+from app.eval.store import METRICS, RunStore
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError
 from app.gateway.client import build_gateway
 from app.gateway.ledger import Ledger
@@ -368,6 +369,24 @@ def _compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _runs(args: argparse.Namespace) -> int:
+    with RunStore(get_settings().runs_dir) as store:
+        rows = store.runs(split=args.split, metric=args.metric)
+    if not rows:
+        print("no eval runs yet; run: uv run hoptrace eval <config>")
+        return 0
+    print(
+        f"{'run_id':34} {'split':5} {'status':8} {'dirty':5} {'n':>5} {'err':>3} {args.metric:>17}"
+    )
+    for r in rows:
+        mean = "-" if r["mean"] is None else f"{r['mean']:.3f}"
+        print(
+            f"{r['run_id']:34} {r['split']:5} {r['status']:8} {r['git_dirty']!s:5} "
+            f"{r['queries']:5} {r['errors']:3} {mean:>17}"
+        )
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -423,6 +442,10 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")
     compare.add_argument("run_b", help="candidate run_id")
     compare.set_defaults(func=_compare)
+    runs = sub.add_parser("runs", help="list eval runs with one metric (reads runs/ via DuckDB)")
+    runs.add_argument("--split", choices=[str(s) for s in Split], default=None)
+    runs.add_argument("--metric", choices=METRICS, default="doc_complete@10")
+    runs.set_defaults(func=_runs)
     return parser
 
 
