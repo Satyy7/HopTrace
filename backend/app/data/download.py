@@ -1,9 +1,7 @@
 """Fetch the MultiHop-RAG dataset files at a pinned revision and verify their SHA-256.
 
-The files are served from the Hugging Face dataset repo ``yixuantt/MultiHopRAG`` at a fixed
-commit. The expected hashes are the Git LFS object ids recorded in the authors' GitHub repo
-``yixuantt/MultiHop-RAG`` (``dataset/`` at commit ``89d5b19``), so a successful download
-proves both official sources hold byte-identical data.
+The files come from the Hugging Face dataset repo ``yixuantt/MultiHopRAG`` at a fixed commit,
+and each must match a pinned size and SHA-256 before it is kept.
 """
 
 import hashlib
@@ -14,8 +12,6 @@ import httpx2
 
 HF_REPO = "yixuantt/MultiHopRAG"
 HF_REVISION = "71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82"
-GITHUB_REPO = "yixuantt/MultiHop-RAG"
-GITHUB_REVISION = "89d5b19bcc8f42b666a20ebda009fafdfe9fe810"
 LICENSE = "ODC-BY"
 CORPUS_FILE = "corpus.json"
 QUERIES_FILE = "MultiHopRAG.json"

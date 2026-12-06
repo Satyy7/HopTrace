@@ -31,7 +31,6 @@ Results, with confidence intervals, cost and run IDs, will be published in `docs
 
 ## Dataset
 
-[MultiHop-RAG](https://github.com/yixuantt/MultiHop-RAG) (Tang & Yang, COLM 2024): 609 news
-articles and 2,556 queries, licensed ODC-BY. The files are fetched from the Hugging Face
-mirror at a pinned commit and must match the SHA-256 recorded in the authors' GitHub repo.
-They are not redistributed here.
+[MultiHop-RAG](https://huggingface.co/datasets/yixuantt/MultiHopRAG) (Tang & Yang, COLM 2024):
+609 news articles and 2,556 queries, licensed ODC-BY. The files are fetched from Hugging Face
+at a pinned commit and must match a pinned SHA-256. They are not redistributed here.

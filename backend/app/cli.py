@@ -194,7 +194,6 @@ def _data_validate(_: argparse.Namespace) -> int:
     payload = {
         "source": {
             "huggingface": f"{download.HF_REPO}@{download.HF_REVISION}",
-            "github_lfs_hashes": f"{download.GITHUB_REPO}@{download.GITHUB_REVISION}",
             "license": download.LICENSE,
             "sha256": {f.name: download.sha256_file(raw_dir / f.name) for f in download.FILES},
         },
