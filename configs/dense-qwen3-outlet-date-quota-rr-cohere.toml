@@ -1,0 +1,14 @@
+name = "dense-qwen3-outlet-date-quota-rr-cohere"
+description = "dense-qwen3-outlet-date-quota, then the top 30 reranked by cohere/rerank-5-fast (chunk shown with outlet, day and title)."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[rerank]
+model = "cohere/rerank-5-fast"
+depth = 30

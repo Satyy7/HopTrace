@@ -4,6 +4,7 @@ import asyncio
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from itertools import chain, zip_longest
 from typing import Any, Literal, Protocol
 
@@ -17,11 +18,12 @@ from app.eval.config import (
     NoRetrieval,
     OracleRetrieval,
     RandomRetrieval,
+    Rerank,
     RunConfig,
 )
 from app.gateway.budget import Category
 from app.gateway.client import Gateway
-from app.gateway.models import GENERATOR, chat_body
+from app.gateway.models import GENERATOR, RERANKERS, chat_body, rerank_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Excerpt, Prompt, get_prompt
 from app.retrieval.dates import find_days
@@ -29,6 +31,12 @@ from app.retrieval.outlets import OutletMatcher
 from app.retrieval.qdrant import QdrantStore
 
 _PLAN_CONCURRENCY = 16  # retrievals in flight while planning a paid run
+
+PlannedCall = tuple[Category, dict[str, Any]]
+
+
+class UpstreamNotCachedError(RuntimeError):
+    """A stage's paid calls cannot be planned until an earlier stage's calls are cached."""
 
 
 @dataclass(frozen=True)
@@ -47,8 +55,8 @@ class QueryOutput:
 class Pipeline(Protocol):
     """Anything that turns a query into a ``QueryOutput``."""
 
-    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
-        """Request bodies of the paid calls ``run`` will make, for the pre-flight estimate."""
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
+        """Category and request body of every paid call ``run`` will make (pre-flight)."""
         ...
 
     async def run(self, query: Query) -> QueryOutput:
@@ -59,7 +67,7 @@ class Pipeline(Protocol):
 class _Free:
     """Mixin for pipelines that make no paid calls."""
 
-    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
         """No paid calls."""
         return []
 
@@ -157,6 +165,71 @@ class DensePipeline(_Free):
         return QueryOutput(tuple(dict.fromkeys(ranked))[: self._depth], None)
 
 
+def rerank_document(excerpt: Excerpt) -> str:
+    """Render a chunk for the reranker: outlet, day and title, then the text.
+
+    Questions name outlets, dates and stories, so the reranker gets the same metadata the
+    generator sees in its excerpts.
+    """
+    day = excerpt.published_at.astimezone(UTC).date().isoformat()
+    return f"{excerpt.source} | {day} | {excerpt.title}\n{excerpt.text}"
+
+
+class RerankPipeline:
+    """Reorders the top ``depth`` chunks of a retriever's ranking with an API reranker.
+
+    Chunks below ``depth`` keep their order after the reranked ones. Candidate rankings are
+    memoized, so planning (the pre-flight) and the run share one retrieval.
+    """
+
+    def __init__(
+        self,
+        retriever: Pipeline,
+        gateway: Gateway,
+        rerank: Rerank,
+        documents: Mapping[str, str],
+    ) -> None:
+        """Rerank with ``rerank.model``; ``documents`` maps chunk IDs to reranker text."""
+        self._retriever, self._gateway = retriever, gateway
+        self._spec, self._depth = RERANKERS[rerank.model], rerank.depth
+        self._documents = documents
+        self._candidates: dict[str, tuple[str, ...]] = {}
+
+    async def _candidates_for(self, query: Query) -> tuple[str, ...]:
+        if query.qid not in self._candidates:
+            output = await self._retriever.run(query)
+            self._candidates[query.qid] = output.chunk_ids or ()
+        return self._candidates[query.qid]
+
+    def _body(self, query: Query, candidates: tuple[str, ...]) -> dict[str, Any]:
+        top = [self._documents[cid] for cid in candidates[: self._depth]]
+        return rerank_body(self._spec, query.query, top)
+
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
+        """One rerank call per query that retrieved anything."""
+        semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
+
+        async def plan(query: Query) -> tuple[Query, tuple[str, ...]]:
+            async with semaphore:
+                return query, await self._candidates_for(query)
+
+        planned = await asyncio.gather(*(plan(q) for q in queries))
+        return [(Category.RERANK, self._body(q, c)) for q, c in planned if c]
+
+    async def run(self, query: Query) -> QueryOutput:
+        """Return the reranked top ``depth``, then the rest of the retrieved ranking."""
+        candidates = await self._candidates_for(query)
+        if not candidates:
+            return QueryOutput(candidates, None)
+        top = candidates[: self._depth]
+        result = await self._gateway.rerank(Category.RERANK, self._body(query, candidates))
+        order = result.ranking
+        if sorted(order) != list(range(len(top))):
+            raise ValueError(f"reranker returned indices {order} for {len(top)} documents")
+        reranked = tuple(top[i] for i in order) + candidates[self._depth :]
+        return QueryOutput(reranked, None, result.cost_usd)
+
+
 class GeneratingPipeline:
     """Optionally retrieves, then asks the generator for a short answer.
 
@@ -186,14 +259,16 @@ class GeneratingPipeline:
         self._prompt, self._max_tokens, self._name = prompt, max_tokens, name
         self._retriever, self._context_k = retriever, context_k
         self._excerpts = excerpts or {}
-        self._rankings: dict[str, tuple[str, ...]] = {}
+        self._rankings: dict[str, tuple[tuple[str, ...], float]] = {}
 
-    async def _retrieve(self, query: Query) -> tuple[str, ...] | None:
+    async def _retrieve(self, query: Query) -> tuple[tuple[str, ...] | None, float]:
+        """Return the ranking and what retrieving it cost (only the first time)."""
         if self._retriever is None:
-            return None
-        if query.qid not in self._rankings:
-            output = await self._retriever.run(query)
-            self._rankings[query.qid] = output.chunk_ids or ()
+            return None, 0.0
+        if query.qid in self._rankings:
+            return self._rankings[query.qid][0], 0.0
+        output = await self._retriever.run(query)
+        self._rankings[query.qid] = (output.chunk_ids or (), output.cost_usd)
         return self._rankings[query.qid]
 
     def _body(self, query: Query, ranking: tuple[str, ...] | None) -> dict[str, Any]:
@@ -201,24 +276,36 @@ class GeneratingPipeline:
         messages = self._prompt.messages(query.query, excerpts)
         return chat_body(GENERATOR, messages, max_tokens=self._max_tokens)
 
-    async def planned_bodies(self, queries: Sequence[Query]) -> list[dict[str, Any]]:
-        """One generator call per query, with its retrieved context."""
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
+        """List the retriever's paid calls, then one generator call per query with its context.
+
+        Planning the prompts needs the final rankings, so a retriever with paid calls (a
+        reranker) must have them all cached first; otherwise planning would spend money.
+        """
+        upstream = await self._retriever.planned_calls(queries) if self._retriever else []
+        if any(not self._gateway.is_cached(body) for _, body in upstream):
+            raise UpstreamNotCachedError(
+                f"{self._name}: the retriever's paid calls are not cached, and the generation "
+                "estimate needs their results; run the retrieval-only config on this split first"
+            )
         semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
 
         async def plan(query: Query) -> dict[str, Any]:
             async with semaphore:
-                return self._body(query, await self._retrieve(query))
+                ranking, _ = await self._retrieve(query)
+                return self._body(query, ranking)
 
-        return list(await asyncio.gather(*(plan(q) for q in queries)))
+        bodies = await asyncio.gather(*(plan(q) for q in queries))
+        return upstream + [(Category.GENERATION, body) for body in bodies]
 
     async def run(self, query: Query) -> QueryOutput:
         """Retrieve (if configured) and generate the answer (cache hits cost $0)."""
         with self._tracer.root(
             self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
         ):
-            ranking = await self._retrieve(query)
+            ranking, retrieval_cost = await self._retrieve(query)
             result = await self._gateway.chat(Category.GENERATION, self._body(query, ranking))
-        return QueryOutput(ranking, result.text.strip(), result.cost_usd)
+        return QueryOutput(ranking, result.text.strip(), result.cost_usd + retrieval_cost)
 
 
 def excerpts_for(chunks: Sequence[Chunk], articles: Mapping[str, Article]) -> dict[str, Excerpt]:
@@ -274,9 +361,15 @@ def build_pipeline(
     """Instantiate the pipeline a config describes.
 
     Generating pipelines need a gateway and tracer (and ``articles`` when the prompt takes
-    context); dense retrieval needs ``dense`` (and ``articles`` to match outlet names).
+    context); dense retrieval needs ``dense`` (and ``articles`` to match outlet names);
+    reranking needs a gateway and ``articles``.
     """
     retriever = _retriever(config, chunks, gold, dense, articles)
+    if config.rerank is not None and retriever is not None:
+        if gateway is None or articles is None:
+            raise ValueError(f"{config.name} reranks: pass a gateway and the articles")
+        documents = {cid: rerank_document(e) for cid, e in excerpts_for(chunks, articles).items()}
+        retriever = RerankPipeline(retriever, gateway, config.rerank, documents)
     generation = config.generation
     if generation is None:
         if retriever is None:

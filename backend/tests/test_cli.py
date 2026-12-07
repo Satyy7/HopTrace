@@ -252,6 +252,7 @@ def test_data_split_writes_then_verifies(
     assert "verified" in out and "written" not in out
     assert sorted(p.name for p in (data_dir / "splits").glob("*.sha256")) == [
         "dev.txt.sha256",
+        "pilot.txt.sha256",
         "smoke.txt.sha256",
         "test.txt.sha256",
     ]
@@ -527,7 +528,7 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     fake_qdrant,
-    embeddings_api,
+    openrouter_api,
 ) -> None:
     data_dir = toy_raw.parents[1]
     settings = _settings(  # an empty models dir: no local model may be touched
@@ -540,7 +541,7 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     monkeypatch.setattr(
         "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
     )
-    monkeypatch.setattr("app.cli.build_gateway", embeddings_api.gateway)
+    monkeypatch.setattr("app.cli.build_gateway", openrouter_api.gateway)
     monkeypatch.setattr(
         "app.cli.QdrantStore",
         lambda url: QdrantStore(url, transport=httpx2.MockTransport(fake_qdrant)),
@@ -561,23 +562,91 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     assert "pre-flight (document embeddings): 1 calls, 0 cached" in capsys.readouterr().out
     assert main(["eval", str(config), "--split", "dev", "--dry-run"]) == 0
     assert "pre-flight (query embeddings): 1 calls, 0 cached" in capsys.readouterr().out
-    assert embeddings_api.sent == [] and not (data_dir / "indexes").exists()
+    assert openrouter_api.sent == [] and not (data_dir / "indexes").exists()
 
     assert main(["index", str(config)]) == 0
     assert ": built at" in capsys.readouterr().out
     assert main(["index", str(config)]) == 0
     assert "already built" in capsys.readouterr().out
-    assert len(embeddings_api.sent) == 1
+    assert len(openrouter_api.sent) == 1
 
     assert main(["eval", str(config), "--split", "dev"]) == 0
     assert main(["eval", str(config), "--split", "dev"]) == 0
     assert "pre-flight (query embeddings): 1 calls, 1 cached" in capsys.readouterr().out
-    assert len(embeddings_api.sent) == 2  # queries embedded once, then served from the cache
+    assert len(openrouter_api.sent) == 2  # queries embedded once, then served from the cache
     run_dir = sorted((tmp_path / "runs" / "eval").iterdir())[0]
     manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
     assert manifest["index"]["embedder"] == "qwen/qwen3-embedding-8b"
     assert manifest["index"]["dim"] == 4096
     assert manifest["query_embeddings"]["preflight"]["calls"] == 1
+
+
+def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_qdrant,
+    hash_embedder,
+    openrouter_api,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=data_dir,
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    monkeypatch.setattr("app.cli.resolve_snapshot", lambda models_dir, repo: Path("rev-test"))
+    monkeypatch.setattr("app.cli.LocalEmbedder", lambda models_dir: hash_embedder)
+    monkeypatch.setattr(
+        "app.cli.QdrantStore",
+        lambda url: QdrantStore(url, transport=httpx2.MockTransport(fake_qdrant)),
+    )
+    monkeypatch.setattr("app.cli.build_gateway", openrouter_api.gateway)
+    monkeypatch.setattr(
+        "app.cli.build_tracer", lambda settings: Tracer(client=None, quota=None, project="t")
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    head = f'chunkset = "{chunkset}"\nretrieval_depth = 5\n[retrieval]\nkind = "dense"\n'
+    rerank = '[rerank]\nmodel = "cohere/rerank-5-fast"\ndepth = 3\n'
+    generation = '[generation]\nprompt = "rag-v1"\ncontext_k = 2\n'
+    retrieval_only = tmp_path / "dense-rerank.toml"
+    retrieval_only.write_text('name = "dense-rerank"\n' + head + rerank, encoding="utf-8")
+    rag = tmp_path / "rag-rerank.toml"
+    rag.write_text('name = "rag-rerank"\n' + head + rerank + generation, encoding="utf-8")
+    assert main(["index", str(retrieval_only)]) == 0
+    capsys.readouterr()
+
+    assert main(["eval", str(retrieval_only), "--split", "dev", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (rerank): 4 calls, 0 cached" in out and "dry run: nothing sent" in out
+    # The generation estimate needs reranked contexts: refused until the reranks are cached.
+    assert main(["eval", str(rag), "--split", "dev", "--dry-run"]) == 2
+    assert "run the retrieval-only config" in capsys.readouterr().err
+    assert openrouter_api.sent == []
+
+    assert main(["eval", str(retrieval_only), "--split", "dev"]) == 0
+    assert len(openrouter_api.sent) == 4
+    [run_dir] = (tmp_path / "runs" / "eval").iterdir()
+    manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+    assert manifest["rerank"]["model"] == "cohere/rerank-5-fast"
+    assert manifest["rerank"]["provider"] == "cohere" and manifest["rerank"]["depth"] == 3
+    assert manifest["rerank"]["preflight"]["calls"] == 4
+    capsys.readouterr()
+
+    assert main(["eval", str(rag), "--split", "dev", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (rerank): 4 calls, 4 cached, estimate $0.0000" in out
+    assert "pre-flight (generation, upper bound: full max_tokens output): 4 calls" in out
+    assert len(openrouter_api.sent) == 4
 
 
 def test_models_dir_is_required_for_dense_configs(

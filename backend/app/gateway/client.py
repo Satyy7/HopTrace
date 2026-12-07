@@ -3,7 +3,7 @@
 import asyncio
 import ssl
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -15,7 +15,8 @@ from openai import APIStatusError, AsyncOpenAI
 from app.config import Settings
 from app.gateway.budget import BudgetGuard, Category
 from app.gateway.cache import ResponseCache, request_key
-from app.gateway.ledger import CostSource, Ledger, LedgerEntry
+from app.gateway.ledger import CallKind, CostSource, Ledger, LedgerEntry
+from app.gateway.models import PROVIDER_NAMES
 from app.gateway.pricing import PreflightReport, PriceSnapshot, estimate_cost, preflight
 
 RUN_APPROVAL_THRESHOLD_USD = 0.25
@@ -23,10 +24,20 @@ _CHAT_SDK_KEYS = frozenset(
     {"model", "messages", "max_tokens", "temperature", "seed", "response_format"}
 )
 _EMBED_SDK_KEYS = frozenset({"model", "input", "encoding_format"})
+_RUN_TYPES: dict[str, Literal["llm", "embedding", "retriever"]] = {
+    "chat": "llm",
+    "embedding": "embedding",
+    "rerank": "retriever",
+}
 _NO_CREDITS = (
     "OpenRouter refused the call for lack of credits (HTTP 402): add credits to the account "
     "behind OPENROUTER_API_KEY, then rerun; responses already cached cost nothing"
 )
+
+
+def _rerank_tokens(body: Mapping[str, Any], usage: Mapping[str, Any]) -> int:
+    """Rerank responses report only ``total_tokens``, all of them input."""
+    return int(usage.get("total_tokens") or 0) if "query" in body else 0
 
 
 class GatewayError(RuntimeError):
@@ -68,6 +79,14 @@ class CallResult:
         """Return embedding vectors in input order."""
         return [d["embedding"] for d in sorted(self.response["data"], key=lambda d: d["index"])]
 
+    @property
+    def ranking(self) -> list[int]:
+        """Return reranked document indices, most relevant first."""
+        results = sorted(
+            self.response["results"], key=lambda r: (-r["relevance_score"], r["index"])
+        )
+        return [r["index"] for r in results]
+
 
 def make_http_client() -> httpx2.AsyncClient:
     """Return an HTTP client that trusts the OS certificate store (TLS-inspecting proxies)."""
@@ -75,12 +94,16 @@ def make_http_client() -> httpx2.AsyncClient:
 
 
 def provider_matches(pinned: str, reported: str) -> bool:
-    """Compare a pinned slug (``google-ai-studio``) with a reported name (``Google AI Studio``)."""
+    """Compare a pinned slug (``google-ai-studio``) with a reported name (``Google AI Studio``).
+
+    Providers whose display name is not their slug spelled out are listed in
+    ``PROVIDER_NAMES`` (``voyageai`` reports as ``VoyageAI by MongoDB``).
+    """
 
     def norm(s: str) -> str:
         return "".join(ch for ch in s.lower() if ch.isalnum())
 
-    return norm(pinned) == norm(reported)
+    return norm(reported) in {norm(pinned), norm(PROVIDER_NAMES.get(pinned, pinned))}
 
 
 class Gateway:
@@ -126,23 +149,41 @@ class Gateway:
         self._cache.close()
         self._ledger.close()
 
+    def preflight_run(
+        self,
+        calls: Mapping[Category, Sequence[Mapping[str, Any]]],
+        approved_usd: float | None = None,
+    ) -> dict[Category, PreflightReport]:
+        """Estimate a planned run per category; refuse it if it needs approval or breaks caps.
+
+        The approval threshold applies to the run's total; each category's estimate is also
+        checked against that category's cap.
+        """
+        reports = {c: preflight(bodies, self._cache, self._prices) for c, bodies in calls.items()}
+        total = sum(r.estimate_usd for r in reports.values())
+        uncached = sum(r.calls - r.cached_calls for r in reports.values())
+        if total > RUN_APPROVAL_THRESHOLD_USD and (approved_usd is None or total > approved_usd):
+            raise RunApprovalRequiredError(
+                f"estimate ${total:.4f} for {uncached} uncached calls exceeds "
+                f"${RUN_APPROVAL_THRESHOLD_USD:.2f}; approve it explicitly (CLI: --approve-usd)"
+            )
+        spent = self._ledger.spent_by_category()
+        for category, report in reports.items():
+            self._guard.check(category, report.estimate_usd, spent)
+        return reports
+
     def preflight(
         self,
         category: Category,
         bodies: Iterable[Mapping[str, Any]],
         approved_usd: float | None = None,
     ) -> PreflightReport:
-        """Estimate a planned run and refuse it if it needs approval or breaks the budget."""
-        report = preflight(bodies, self._cache, self._prices)
-        over_threshold = report.estimate_usd > RUN_APPROVAL_THRESHOLD_USD
-        if over_threshold and (approved_usd is None or report.estimate_usd > approved_usd):
-            raise RunApprovalRequiredError(
-                f"estimate ${report.estimate_usd:.4f} for {report.calls - report.cached_calls} "
-                f"uncached calls exceeds ${RUN_APPROVAL_THRESHOLD_USD:.2f}; "
-                "approve it explicitly (CLI: --approve-usd)"
-            )
-        self._guard.check(category, report.estimate_usd, self._ledger.spent_by_category())
-        return report
+        """Estimate a planned run in one category (see ``preflight_run``)."""
+        return self.preflight_run({category: list(bodies)}, approved_usd)[category]
+
+    def is_cached(self, body: Mapping[str, Any]) -> bool:
+        """Whether ``body`` would be served from the response cache (free)."""
+        return self._cache.get(request_key(body)) is not None
 
     async def chat(self, category: Category, body: Mapping[str, Any]) -> CallResult:
         """Send a chat-completions body built by ``app.gateway.models.chat_body``."""
@@ -152,13 +193,17 @@ class Gateway:
         """Send an embeddings body built by ``app.gateway.models.embedding_body``."""
         return await self._call(category, "embedding", body)
 
+    async def rerank(self, category: Category, body: Mapping[str, Any]) -> CallResult:
+        """Send a rerank body built by ``app.gateway.models.rerank_body``."""
+        return await self._call(category, "rerank", body)
+
     async def _call(
-        self, category: Category, kind: Literal["chat", "embedding"], body: Mapping[str, Any]
+        self, category: Category, kind: CallKind, body: Mapping[str, Any]
     ) -> CallResult:
         # A child span of the current root trace; sends nothing when tracing is disabled.
         with trace(
             f"{kind}:{body['model']}",
-            run_type="llm" if kind == "chat" else "embedding",
+            run_type=_RUN_TYPES[kind],
             inputs={"body": dict(body)},
             metadata={"category": str(category)},
         ) as span:
@@ -175,7 +220,7 @@ class Gateway:
             return result
 
     async def _execute(
-        self, category: Category, kind: Literal["chat", "embedding"], body: Mapping[str, Any]
+        self, category: Category, kind: CallKind, body: Mapping[str, Any]
     ) -> CallResult:
         key = request_key(body)
         cached = self._cache.get(key)
@@ -210,6 +255,8 @@ class Gateway:
         return CallResult(response, cost, cache_hit=False, latency_ms=latency_ms)
 
     async def _send(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        if kind == "rerank":  # no SDK method: the client's generic POST keeps retries and TLS
+            return await self._client.post("/rerank", body=dict(body), cast_to=object)
         sdk_keys = _CHAT_SDK_KEYS if kind == "chat" else _EMBED_SDK_KEYS
         sdk_args = {k: v for k, v in body.items() if k in sdk_keys}
         extra = {k: v for k, v in body.items() if k not in sdk_keys}
@@ -226,7 +273,8 @@ class Gateway:
         if usage.get("cost") is not None:
             return float(usage["cost"]), "reported"
         price = self._prices.price(body["model"])
-        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        prompt = usage.get("prompt_tokens") or _rerank_tokens(body, usage)
+        completion = usage.get("completion_tokens") or 0
         return prompt * price.prompt + completion * price.completion + price.request, "computed"
 
     @staticmethod
@@ -244,7 +292,7 @@ class Gateway:
     def _record(
         self,
         category: Category,
-        kind: Literal["chat", "embedding"],
+        kind: CallKind,
         body: Mapping[str, Any],
         key: str,
         response: Mapping[str, Any],
@@ -265,7 +313,7 @@ class Gateway:
                 cache_hit=source == "cache",
                 provider=response.get("provider"),
                 run_id=self._run_id,
-                prompt_tokens=usage.get("prompt_tokens"),
+                prompt_tokens=usage.get("prompt_tokens") or _rerank_tokens(body, usage) or None,
                 completion_tokens=usage.get("completion_tokens"),
                 reasoning_tokens=details.get("reasoning_tokens"),
                 latency_ms=latency_ms,

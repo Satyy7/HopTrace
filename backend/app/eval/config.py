@@ -81,6 +81,13 @@ class Generation(_Strict):
         return name
 
 
+class Rerank(_Strict):
+    """Reorder the top ``depth`` retrieved chunks with an approved API reranker."""
+
+    model: Literal["cohere/rerank-5-fast", "mongodb/rerank-2.5"]
+    depth: int = Field(default=30, ge=2, le=100)
+
+
 class RunConfig(_Strict):
     """Everything that determines a run's outputs (besides code version and data hashes)."""
 
@@ -89,11 +96,17 @@ class RunConfig(_Strict):
     chunkset: str = Field(pattern=r"^chunks-[0-9a-f]{12}$")
     retrieval_depth: int = Field(default=50, ge=1, le=200)
     retrieval: Retrieval
+    rerank: Rerank | None = None
     generation: Generation | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> "RunConfig":
         retrieves = not isinstance(self.retrieval, NoRetrieval)
+        if self.rerank is not None:
+            if not retrieves:
+                raise ValueError("[rerank] needs retrieval to rerank")
+            if self.rerank.depth > self.retrieval_depth:
+                raise ValueError("rerank depth cannot exceed retrieval_depth")
         generation = self.generation
         if generation is None:
             if not retrieves:

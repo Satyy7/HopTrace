@@ -21,7 +21,7 @@ uv run hoptrace doctor        # checks Python, local models, Qdrant, API keys
 uv run hoptrace data download # MultiHop-RAG at a pinned revision, SHA-256 verified
 uv run hoptrace data validate # integrity checks, per-type stats, samples -> runs/data/
 uv run hoptrace data chunk    # content-hashed chunk set + chunk-level gold
-uv run hoptrace data split    # stratified dev/test/smoke splits (test is locked)
+uv run hoptrace data split    # stratified dev/test/smoke/pilot splits (test is locked)
 uv run hoptrace index configs/dense-bge.toml          # embed chunks on CPU -> Qdrant (once)
 uv run hoptrace index configs/dense-qwen3.toml --dry-run # API embedder: pre-flight estimate first
 uv run hoptrace eval configs/random.toml --split dev   # -> runs/eval/<run_id>/

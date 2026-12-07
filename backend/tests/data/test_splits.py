@@ -51,11 +51,16 @@ def _queries() -> list[Query]:
 
 def test_splits_are_disjoint_complete_and_stratified() -> None:
     queries = _queries()
-    splits = make_splits(queries, smoke_size=10)
-    dev, test, smoke = (set(splits[s]) for s in Split)
+    splits = make_splits(queries, smoke_size=10, pilot_size=20)
+    dev, test, smoke, pilot = (set(splits[s]) for s in Split)
     assert dev.isdisjoint(test)
     assert dev | test == {q.qid for q in queries}
-    assert smoke <= dev
+    assert smoke <= dev and pilot <= dev
+    assert type_counts(queries, splits[Split.PILOT]) == {str(t): 5 for t in QueryType}
+    # The pilot draw does not disturb the other splits.
+    without = make_splits(queries, smoke_size=10, pilot_size=0)
+    assert all(without[s] == splits[s] for s in (Split.DEV, Split.TEST, Split.SMOKE))
+    assert len(make_splits(queries, pilot_size=10_000)[Split.PILOT]) == len(dev)
     assert len(test) == 48  # 30% of each stratum: six of 20 (6 each) and null's 40 (12)
     assert type_counts(queries, splits[Split.TEST]) == {str(t): 12 for t in QueryType}
     assert sum(type_counts(queries, splits[Split.SMOKE]).values()) == 10
@@ -137,4 +142,5 @@ def test_real_splits_match_committed_hashes(tmp_path: Path) -> None:
         "dev: 1789 queries",
         "test: 767 queries",
         "smoke: 30 queries",
+        "pilot: 300 queries",
     ]

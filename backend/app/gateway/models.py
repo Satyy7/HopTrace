@@ -46,7 +46,17 @@ JUDGE = ModelSpec(
 EMBEDDER = ModelSpec(
     "qwen/qwen3-embedding-8b", provider="nebius", kind="embedding", quantization="bf16"
 )
-APPROVED: tuple[ModelSpec, ...] = (GENERATOR, JUDGE, EMBEDDER)
+# Display names OpenRouter reports for providers whose name is not just their slug.
+PROVIDER_NAMES: dict[str, str] = {"voyageai": "VoyageAI by MongoDB"}
+
+RERANKERS: dict[str, ModelSpec] = {
+    spec.model: spec
+    for spec in (
+        ModelSpec("cohere/rerank-5-fast", provider="cohere", kind="rerank"),
+        ModelSpec("mongodb/rerank-2.5", provider="voyageai", kind="rerank"),
+    )
+}
+APPROVED: tuple[ModelSpec, ...] = (GENERATOR, JUDGE, EMBEDDER, *RERANKERS.values())
 
 
 def chat_body(
@@ -92,5 +102,19 @@ def embedding_body(spec: ModelSpec, texts: Sequence[str]) -> dict[str, Any]:
         "model": spec.model,
         "input": list(texts),
         "encoding_format": "float",
+        "provider": spec.provider_prefs(),
+    }
+
+
+def rerank_body(spec: ModelSpec, query: str, documents: Sequence[str]) -> dict[str, Any]:
+    """Build a rerank body scoring every document (no ``top_n``: the full order is kept)."""
+    if spec.kind != "rerank":
+        raise ValueError(f"{spec.model} is a {spec.kind} model, not rerank")
+    if not documents:
+        raise ValueError("documents must not be empty")
+    return {
+        "model": spec.model,
+        "query": query,
+        "documents": list(documents),
         "provider": spec.provider_prefs(),
     }

@@ -16,6 +16,7 @@ from app.gateway.models import ModelSpec
 # Deliberately pessimistic (English averages ~4 chars/token): estimates must not undershoot.
 CHARS_PER_TOKEN = 3.0
 MESSAGE_OVERHEAD_TOKENS = 4
+RERANK_DOCUMENT_OVERHEAD_TOKENS = 8  # special tokens per (query, document) pair
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,12 @@ def estimate_cost(body: Mapping[str, Any], price: Price) -> float:
             estimate_tokens(m["content"]) + MESSAGE_OVERHEAD_TOKENS for m in body["messages"]
         )
         completion = int(body["max_tokens"])
+    elif "query" in body:  # rerank: the query is billed once per document, plus framing
+        documents = [
+            estimate_tokens(d) + RERANK_DOCUMENT_OVERHEAD_TOKENS for d in body["documents"]
+        ]
+        prompt = estimate_tokens(body["query"]) * len(documents) + sum(documents)
+        completion = 0
     else:
         prompt = sum(estimate_tokens(t) for t in body["input"])
         completion = 0

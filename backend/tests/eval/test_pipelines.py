@@ -8,14 +8,24 @@ import pytest
 
 from app.data.chunking import Chunk
 from app.data.multihop import load_dataset
-from app.eval.config import DenseRetrieval, Generation, NoRetrieval, OracleRetrieval, RunConfig
+from app.eval.config import (
+    DenseRetrieval,
+    Generation,
+    NoRetrieval,
+    OracleRetrieval,
+    Rerank,
+    RunConfig,
+)
 from app.eval.pipelines import (
     DenseInputs,
     DensePipeline,
     GeneratingPipeline,
     QueryOutput,
+    RerankPipeline,
+    UpstreamNotCachedError,
     build_pipeline,
     excerpts_for,
+    rerank_document,
 )
 from app.gateway.budget import Category
 from app.gateway.client import CallResult
@@ -65,14 +75,14 @@ def test_closed_book_asks_the_generator_without_context(toy_raw: Path) -> None:
     assert body["messages"] == CLOSED_BOOK_V1.messages(query.query)
 
 
-def test_planned_bodies_match_the_calls_made(toy_raw: Path) -> None:
+def test_planned_calls_match_the_calls_made(toy_raw: Path) -> None:
     queries = load_dataset(toy_raw).queries
     gateway = _FakeGateway()
     pipeline = build_pipeline(_config(), [], {}, gateway=gateway, tracer=OFF)
-    planned = asyncio.run(pipeline.planned_bodies(queries))
+    planned = asyncio.run(pipeline.planned_calls(queries))
     for query in queries:
         asyncio.run(pipeline.run(query))
-    assert planned == [body for _, body in gateway.calls]
+    assert planned == gateway.calls
 
 
 def test_free_pipelines_plan_no_paid_calls(toy_raw: Path) -> None:
@@ -80,7 +90,7 @@ def test_free_pipelines_plan_no_paid_calls(toy_raw: Path) -> None:
         name="o", chunkset="chunks-0123456789ab", retrieval=OracleRetrieval(kind="oracle")
     )
     queries = load_dataset(toy_raw).queries
-    assert asyncio.run(build_pipeline(oracle, [], {}).planned_bodies(queries)) == []
+    assert asyncio.run(build_pipeline(oracle, [], {}).planned_calls(queries)) == []
 
 
 def test_generating_pipeline_needs_a_gateway() -> None:
@@ -105,7 +115,7 @@ def test_dense_pipeline_returns_nearest_chunks(toy_raw: Path, fake_qdrant, hash_
             await s.load(index, [{"source": "Wired", "day": "2023-10-01"}] * 6)
             dense = DenseInputs(s, collection_name(index.index_id), {query.qid: vectors[4]})
             pipeline = build_pipeline(config, [], {}, dense=dense)
-            assert await pipeline.planned_bodies([query]) == []
+            assert await pipeline.planned_calls([query]) == []
             return (await pipeline.run(query)).chunk_ids
 
     ranked = asyncio.run(scenario())
@@ -218,7 +228,7 @@ class _CountingOracle:
     def __init__(self, ranking: tuple[str, ...]) -> None:
         self.ranking, self.calls = ranking, 0
 
-    async def planned_bodies(self, queries) -> list:
+    async def planned_calls(self, queries) -> list:
         return []
 
     async def run(self, query) -> QueryOutput:
@@ -242,7 +252,8 @@ def test_rag_puts_top_k_excerpts_in_rank_order_and_retrieves_once(toy_raw: Path)
         gateway, OFF, RAG_V1, 64, "rag", retriever=retriever, context_k=2, excerpts=excerpts
     )
 
-    [planned] = asyncio.run(pipeline.planned_bodies([query]))
+    [(category, planned)] = asyncio.run(pipeline.planned_calls([query]))
+    assert category is Category.GENERATION
     output = asyncio.run(pipeline.run(query))
     assert retriever.calls == 1  # the run reused the pre-flight retrieval
     assert output.chunk_ids == ranking  # full ranking for retrieval metrics
@@ -275,3 +286,98 @@ def test_unvalidated_config_that_does_nothing_is_refused() -> None:
     )
     with pytest.raises(ValueError, match="neither retrieves nor generates"):
         build_pipeline(config, [], {})
+
+
+RANKING = ("c-a", "c-b", "c-c", "c-d", "c-e")
+DOCUMENTS = {"c-a": "aaa", "c-b": "b", "c-c": "cc", "c-d": "d", "c-e": "e"}
+COHERE = Rerank(model="cohere/rerank-5-fast", depth=3)
+
+
+def test_rerank_reorders_the_top_depth_and_keeps_the_rest(toy_raw: Path, openrouter_api) -> None:
+    query = load_dataset(toy_raw).queries[0]
+    retriever = _CountingOracle(RANKING)
+
+    async def scenario() -> tuple:
+        async with openrouter_api.gateway() as gateway:
+            pipeline = RerankPipeline(retriever, gateway, COHERE, DOCUMENTS)
+            planned = await pipeline.planned_calls([query])
+            return planned, await pipeline.run(query)
+
+    [(category, body)], output = asyncio.run(scenario())
+    assert category is Category.RERANK and body["documents"] == ["aaa", "b", "cc"]
+    assert output.chunk_ids == ("c-b", "c-c", "c-a", "c-d", "c-e")  # fake: shorter first
+    assert output.cost_usd == 1e-7
+    assert retriever.calls == 1  # planning and the run shared one retrieval
+
+
+def test_rerank_rejects_a_ranking_that_is_not_a_permutation(toy_raw: Path) -> None:
+    query = load_dataset(toy_raw).queries[0]
+
+    class _Broken:
+        async def rerank(self, category, body) -> CallResult:
+            results = [{"index": 0, "relevance_score": 1.0}]
+            return CallResult({"results": results}, 0.0, cache_hit=False, latency_ms=1.0)
+
+    pipeline = RerankPipeline(_CountingOracle(RANKING), _Broken(), COHERE, DOCUMENTS)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="for 3 documents"):
+        asyncio.run(pipeline.run(query))
+    empty = RerankPipeline(_CountingOracle(()), _Broken(), COHERE, DOCUMENTS)  # type: ignore[arg-type]
+    assert asyncio.run(empty.run(query)).chunk_ids == ()
+    assert asyncio.run(empty.planned_calls([query])) == []
+
+
+def test_generation_is_planned_only_once_the_rerank_calls_are_cached(
+    toy_raw: Path, openrouter_api
+) -> None:
+    dataset = load_dataset(toy_raw)
+    query = dataset.queries[0]
+    excerpt = excerpts_for(
+        [Chunk("c-a", dataset.articles[0].doc_id, 0, 0, 1, 1, "aaa")],
+        {a.doc_id: a for a in dataset.articles},
+    )["c-a"]
+    excerpts = dict.fromkeys(RANKING, excerpt)
+
+    async def scenario() -> list:
+        async with openrouter_api.gateway() as gateway:
+            reranker = RerankPipeline(_CountingOracle(RANKING), gateway, COHERE, DOCUMENTS)
+            pipeline = GeneratingPipeline(
+                gateway,
+                OFF,
+                RAG_V1,
+                64,
+                "rag",
+                retriever=reranker,
+                context_k=2,
+                excerpts=excerpts,
+            )
+            with pytest.raises(UpstreamNotCachedError, match="run the retrieval-only config"):
+                await pipeline.planned_calls([query])
+            await reranker.run(query)  # what the retrieval-only run does: fills the cache
+            return await pipeline.planned_calls([query])
+
+    planned = asyncio.run(scenario())
+    assert [c for c, _ in planned] == [Category.RERANK, Category.GENERATION]
+    assert len(openrouter_api.sent) == 1  # planning sent nothing
+
+
+def test_rerank_document_carries_outlet_day_and_title(toy_raw: Path) -> None:
+    dataset = load_dataset(toy_raw)
+    article = dataset.articles[0]
+    chunk = Chunk("c-a", article.doc_id, 0, 0, 1, 1, "body text")
+    excerpt = excerpts_for([chunk], {article.doc_id: article})["c-a"]
+    day = article.published_at.date().isoformat()
+    assert rerank_document(excerpt) == f"{article.source} | {day} | {article.title}\nbody text"
+
+
+def test_reranking_configs_need_a_gateway_and_articles(toy_raw: Path) -> None:
+    config = RunConfig(
+        name="o",
+        chunkset="chunks-0123456789ab",
+        retrieval=OracleRetrieval(kind="oracle"),
+        rerank=COHERE,
+    )
+    with pytest.raises(ValueError, match="reranks: pass a gateway and the articles"):
+        build_pipeline(config, [], {})
+    articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
+    pipeline = build_pipeline(config, [], {}, gateway=_FakeGateway(), articles=articles)  # type: ignore[arg-type]
+    assert isinstance(pipeline, RerankPipeline)

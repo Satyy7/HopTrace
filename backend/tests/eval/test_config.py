@@ -10,6 +10,8 @@ from app.eval.config import (
     NoRetrieval,
     OracleRetrieval,
     RandomRetrieval,
+    Rerank,
+    RunConfig,
     load_config,
 )
 
@@ -119,3 +121,26 @@ def test_date_quota_needs_the_outlet_quota_not_the_filter() -> None:
     assert DenseRetrieval(kind="dense", dates="quota").outlets is None
     with pytest.raises(ValidationError, match="use it with outlets = 'quota'"):
         DenseRetrieval(kind="dense", outlets="filter", dates="quota")
+
+
+def test_rerank_section_is_checked_against_retrieval() -> None:
+    base = {"name": "x", "chunkset": "chunks-0123456789ab", "retrieval_depth": 20}
+    rerank = Rerank(model="mongodb/rerank-2.5")
+    assert rerank.depth == 30
+    ok = RunConfig(
+        **base,
+        retrieval=OracleRetrieval(kind="oracle"),
+        rerank=rerank.model_copy(update={"depth": 20}),
+    )
+    assert ok.canonical()["rerank"] == {"model": "mongodb/rerank-2.5", "depth": 20}
+    with pytest.raises(ValidationError, match="rerank depth cannot exceed retrieval_depth"):
+        RunConfig(**base, retrieval=OracleRetrieval(kind="oracle"), rerank=rerank)
+    with pytest.raises(ValidationError, match="needs retrieval to rerank"):
+        RunConfig(
+            **base,
+            retrieval=NoRetrieval(kind="none"),
+            rerank=rerank,
+            generation=Generation(prompt="closed-book-v1"),
+        )
+    with pytest.raises(ValidationError):
+        Rerank(model="qwen/qwen3-reranker-8b")

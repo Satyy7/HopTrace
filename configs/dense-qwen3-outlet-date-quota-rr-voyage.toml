@@ -1,0 +1,14 @@
+name = "dense-qwen3-outlet-date-quota-rr-voyage"
+description = "dense-qwen3-outlet-date-quota, then the top 30 reranked by mongodb/rerank-2.5 (chunk shown with outlet, day and title)."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[rerank]
+model = "mongodb/rerank-2.5"
+depth = 30

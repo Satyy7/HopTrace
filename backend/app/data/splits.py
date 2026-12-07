@@ -1,9 +1,12 @@
-"""Deterministic dev/test/smoke splits, verified against committed SHA-256 files.
+"""Deterministic dev/test/smoke/pilot splits, verified against committed SHA-256 files.
 
 - **dev / test:** ~70/30, stratified by query type and number of evidence documents, with a
   fixed seed. Queries are ordered by ``qid`` before shuffling, so file order cannot change
   the split.
 - **smoke:** 30 dev queries, allocated across query types in proportion to dev.
+- **pilot:** 300 dev queries, allocated the same way, drawn with their own seeded generator
+  (so adding it changed no other split). Used to compare paid options cheaply before a
+  full dev run.
 - Each split is a text file of sorted qids. Its SHA-256 lives next to it in
   ``<split>.txt.sha256`` (the only split files under version control), so any change to a
   split is detected on load.
@@ -22,14 +25,16 @@ from app.data.multihop import Query, QueryType
 SEED = 20231206
 TEST_FRACTION = 0.30
 SMOKE_SIZE = 30
+PILOT_SIZE = 300
 
 
 class Split(StrEnum):
-    """The three query splits."""
+    """The query splits."""
 
     DEV = "dev"
     TEST = "test"
     SMOKE = "smoke"
+    PILOT = "pilot"
 
 
 class LockedSplitError(PermissionError):
@@ -60,6 +65,7 @@ def make_splits(
     seed: int = SEED,
     test_fraction: float = TEST_FRACTION,
     smoke_size: int = SMOKE_SIZE,
+    pilot_size: int = PILOT_SIZE,
 ) -> dict[Split, list[str]]:
     """Return sorted qid lists for each split; the same inputs always give the same split."""
     strata: dict[tuple[str, int], list[Query]] = defaultdict(list)
@@ -84,10 +90,17 @@ def make_splits(
     for query_type in sorted(by_type):
         smoke += rng.sample(by_type[query_type], allocation[query_type])
 
+    pilot_rng = random.Random(f"{seed}:pilot")
+    pilot: list[Query] = []
+    allocation = _allocate({t: len(qs) for t, qs in by_type.items()}, min(pilot_size, len(dev)))
+    for query_type in sorted(by_type):
+        pilot += pilot_rng.sample(by_type[query_type], allocation[query_type])
+
     return {
         Split.DEV: sorted(q.qid for q in dev),
         Split.TEST: sorted(q.qid for q in test),
         Split.SMOKE: sorted(q.qid for q in smoke),
+        Split.PILOT: sorted(q.qid for q in pilot),
     }
 
 

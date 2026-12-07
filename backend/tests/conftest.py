@@ -211,11 +211,12 @@ def hash_embedder() -> HashEmbedder:
     return HashEmbedder()
 
 
-class FakeEmbeddingsAPI:
-    """Stands in for OpenRouter's embeddings endpoint behind a real ``Gateway``.
+class FakeOpenRouterAPI:
+    """Stands in for OpenRouter's embeddings and rerank endpoints behind a real ``Gateway``.
 
-    Vectors come from ``HashEmbedder`` at the API embedder's dimension; every request body
-    is recorded in ``sent``.
+    Vectors come from ``HashEmbedder`` at the API embedder's dimension. The reranker scores
+    shorter documents higher (ties by position), so its order is easy to predict. Every
+    request body is recorded in ``sent``.
     """
 
     def __init__(self, tmp_path: Path) -> None:
@@ -230,6 +231,16 @@ class FakeEmbeddingsAPI:
 
         body = json.loads(request.content)
         self.sent.append(body)
+        if request.url.path.endswith("/rerank"):
+            results = [
+                {"index": i, "relevance_score": 1.0 / (1 + len(d))}
+                for i, d in enumerate(body["documents"])
+            ]
+            usage = {"total_tokens": 10 * len(results), "cost": 1e-7}
+            provider = "Cohere" if body["provider"]["only"] == ["cohere"] else "VoyageAI"
+            return httpx2.Response(
+                200, json={"results": results, "usage": usage, "provider": provider}
+            )
         vectors = self._vectors.embed_documents(body["input"])
         data = [
             {"object": "embedding", "index": i, "embedding": v.tolist()}
@@ -242,15 +253,22 @@ class FakeEmbeddingsAPI:
             | {"usage": usage},
         )
 
-    def gateway(self, *args: Any, **kwargs: Any) -> Any:
-        """A gateway over this fake; signature-compatible with ``build_gateway``."""
+    def vectors_for(self, texts: Sequence[str]) -> np.ndarray:
+        """The vectors this fake returns for ``texts``."""
+        return self._vectors.embed_documents(texts)
+
+    def gateway(self, *args: Any, price: float = 1e-8, **kwargs: Any) -> Any:
+        """A gateway over this fake; signature-compatible with ``build_gateway``.
+
+        ``price`` is the per-token input price of the embedder and the rerankers.
+        """
         from openai import AsyncOpenAI
 
         from app.gateway.budget import BudgetGuard
         from app.gateway.cache import ResponseCache
         from app.gateway.client import Gateway
         from app.gateway.ledger import Ledger
-        from app.gateway.models import EMBEDDER
+        from app.gateway.models import EMBEDDER, GENERATOR, RERANKERS
         from app.gateway.pricing import Price, PriceSnapshot
 
         client = AsyncOpenAI(
@@ -263,10 +281,14 @@ class FakeEmbeddingsAPI:
             cache=ResponseCache(self._tmp / "cache.sqlite"),
             ledger=Ledger(self._tmp / "ledger.sqlite"),
             guard=BudgetGuard(),
-            prices=PriceSnapshot("t", {EMBEDDER.model: Price(1e-8, 0.0, 0.0, "x")}),
+            prices=PriceSnapshot(
+                "t",
+                {m: Price(price, 0.0, 0.0, "x") for m in (EMBEDDER.model, *RERANKERS)}
+                | {GENERATOR.model: Price(3e-8, 1.3e-7, 0.0, "alibaba")},
+            ),
         )
 
 
 @pytest.fixture
-def embeddings_api(tmp_path: Path) -> FakeEmbeddingsAPI:
-    return FakeEmbeddingsAPI(tmp_path)
+def openrouter_api(tmp_path: Path) -> FakeOpenRouterAPI:
+    return FakeOpenRouterAPI(tmp_path)

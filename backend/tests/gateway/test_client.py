@@ -307,6 +307,9 @@ def test_concurrency_bounds(stores: tuple[ResponseCache, Ledger]) -> None:
         ("google-ai-studio", "Google AI Studio", True),
         ("nebius", "Nebius", True),
         ("alibaba", "Alibaba Cloud", False),
+        ("voyageai", "VoyageAI by MongoDB", True),
+        ("voyageai", "VoyageAI", True),
+        ("cohere", "VoyageAI by MongoDB", False),
     ],
 )
 def test_provider_matches(pinned: str, reported: str, expected: bool) -> None:

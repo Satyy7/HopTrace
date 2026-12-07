@@ -8,6 +8,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
@@ -49,7 +50,7 @@ from app.eval.compare import (
 )
 from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
-from app.eval.pipelines import DenseInputs, build_pipeline
+from app.eval.pipelines import DenseInputs, UpstreamNotCachedError, build_pipeline
 from app.eval.report import format_accuracy, render_report, select_runs
 from app.eval.runner import (
     DatasetMismatchError,
@@ -62,7 +63,7 @@ from app.eval.store import METRICS, RunStore
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError, Category
 from app.gateway.client import OutOfCreditsError, RunApprovalRequiredError, build_gateway
 from app.gateway.ledger import Ledger
-from app.gateway.models import APPROVED, EMBEDDER, GENERATOR
+from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, RERANKERS
 from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
 from app.gateway.tracing import build_tracer
@@ -105,6 +106,7 @@ _EXPECTED_ERRORS = (
     QdrantError,
     RunApprovalRequiredError,
     SplitIntegrityError,
+    UpstreamNotCachedError,
 )
 
 
@@ -329,7 +331,7 @@ def _data_split(_: argparse.Namespace) -> int:
     splits = make_splits(dataset.queries)
     for line in write_splits(splits, splits_dir):
         print(line)
-    for split in (Split.DEV, Split.SMOKE):  # round trip through the hash-checked loader
+    for split in (Split.DEV, Split.SMOKE, Split.PILOT):  # round trip through the hash check
         if load_split(split, splits_dir) != splits[split]:
             raise SplitIntegrityError(f"{split}: reloaded split differs from the computed one")
     counts = {str(s): type_counts(dataset.queries, qids) for s, qids in splits.items()}
@@ -446,17 +448,18 @@ async def _run_eval(
     generation = config.generation
     retrieval = config.retrieval
     api_embedder = isinstance(retrieval, DenseRetrieval) and retrieval.embedder == QWEN3_NAME
-    if generation is None and not api_embedder and args.dry_run:
+    paid_stages = generation is not None or config.rerank is not None
+    if not paid_stages and not api_embedder and args.dry_run:
         print("pre-flight: no paid calls")
         return None
     async with AsyncExitStack() as stack:
         extra: dict[str, Any] = {}
         dense = gateway = tracer = embedder = None
-        if generation is not None or api_embedder:
+        if paid_stages or api_embedder:
             gateway = await stack.enter_async_context(build_gateway(settings))
         if api_embedder and gateway is not None:
-            # Query embeddings are needed to plan the generation prompts, so a dry run of a
-            # generating config sends them (about $0.001 for the dev split).
+            # Query embeddings are needed to plan reranking and generation, so a dry run of
+            # such a config sends them (about $0.001 for the dev split).
             embedder = GatewayEmbedder(gateway)
             report = gateway.preflight(
                 Category.EMBEDDINGS,
@@ -465,7 +468,7 @@ async def _run_eval(
             )
             _print_preflight("query embeddings", report)
             extra["query_embeddings"] = {"preflight": _preflight_dict(report)}
-            if args.dry_run and generation is None:
+            if args.dry_run and not paid_stages:
                 print("dry run: nothing sent")
                 return None
         if isinstance(retrieval, DenseRetrieval):
@@ -485,17 +488,29 @@ async def _run_eval(
             dense=dense,
             articles=inputs.articles,
         )
-        if gateway is not None and generation is not None:
-            report = gateway.preflight(
-                Category.GENERATION,
-                await pipeline.planned_bodies(inputs.queries),
-                approved_usd=args.approve_usd,
-            )
-            _print_preflight("generation, upper bound: full max_tokens output", report)
+        if gateway is not None and paid_stages:
+            planned: dict[Category, list[dict[str, Any]]] = defaultdict(list)
+            for category, body in await pipeline.planned_calls(inputs.queries):
+                planned[category].append(body)
+            reports = gateway.preflight_run(planned, approved_usd=args.approve_usd)
+            for category, report in reports.items():
+                label = str(category)
+                if category is Category.GENERATION:
+                    label += ", upper bound: full max_tokens output"
+                _print_preflight(label, report)
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None
-            extra |= _generation_manifest(generation, report)
+            if config.rerank is not None:
+                spec = RERANKERS[config.rerank.model]
+                extra["rerank"] = {
+                    "model": spec.model,
+                    "provider": spec.provider,
+                    "depth": config.rerank.depth,
+                    "preflight": _preflight_dict(reports[Category.RERANK]),
+                }
+            if generation is not None:
+                extra |= _generation_manifest(generation, reports[Category.GENERATION])
         run_id, run_dir = start_run(settings.runs_dir, config)
         if gateway is not None:
             gateway.bind_run(run_id)
