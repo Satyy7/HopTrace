@@ -14,7 +14,7 @@ from app.agent.check import Checker
 from app.agent.decompose import Decomposer
 from app.agent.prompts import CHECK_V1, DECOMPOSE_V2
 from app.data.chunking import Chunk
-from app.data.multihop import Query, load_dataset
+from app.data.multihop import NULL_ANSWER, Query, load_dataset
 from app.eval.config import (
     BM25,
     Agent,
@@ -51,7 +51,7 @@ from app.gateway.ledger import Ledger
 from app.gateway.models import EMBEDDER, GENERATOR
 from app.gateway.pricing import Price, PriceSnapshot
 from app.gateway.tracing import Tracer
-from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1, Excerpt
+from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1, RAG_V3, Excerpt
 from app.retrieval.index import DenseIndex
 from app.retrieval.lexical import BM25Index
 from app.retrieval.outlets import OutletMatcher
@@ -337,13 +337,18 @@ class _AgentAPI:
 
     def _chat(self, body: dict[str, Any]) -> httpx2.Response:
         system, user = (m["content"] for m in body["messages"])
+        refused = (system == DECOMPOSE_V2.system and "forbidden" in user) or (
+            system == RAG_V1.system and "unsayable" in user
+        )
+        if refused:
+            error = {"error": {"message": "Output data may contain inappropriate content"}}
+            return httpx2.Response(403, json=error)
         if system == DECOMPOSE_V2.system:
-            if "forbidden" in user:
-                error = {"error": {"message": "Output data may contain inappropriate content"}}
-                return httpx2.Response(403, json=error)
             reply = "Wired on rates\nFortune on rates"
         elif system == CHECK_V1.system:
             reply = self.checks.pop(0) if self.checks else "1: FOUND 1\n2: FOUND 2"
+        elif system == RAG_V3.system:
+            reply = "1: Wired rates rose\nAnswer: No"
         else:
             reply = "Yes"
         choice = {"index": 0, "message": {"role": "assistant", "content": reply}}
@@ -665,6 +670,7 @@ def test_rag_puts_top_k_excerpts_in_rank_order_and_retrieves_once(toy_raw: Path)
     user = body["messages"][1]["content"]
     assert user.index("[1]") < user.index("text 3") < user.index("[2]") < user.index("text 2")
     assert "text 1" not in user  # only the top context_k chunks
+    assert output.answer == "Sam Bankman-Fried" and output.details is None
     assert f"{article.source} | {article.published_at:%Y-%m-%d %H:%M} UTC | {article.title}" in user
 
 
@@ -784,3 +790,65 @@ def test_reranking_configs_need_a_gateway_and_articles(toy_raw: Path) -> None:
     articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
     pipeline = build_pipeline(config, [], {}, gateway=_FakeGateway(), articles=articles)  # type: ignore[arg-type]
     assert isinstance(pipeline, RerankPipeline)
+
+
+class _NotesGateway(_FakeGateway):
+    async def chat(self, category: Category, body: dict[str, Any]) -> CallResult:
+        self.calls.append((category, body))
+        reply = "[1] Wired: rates rose on Oct 1\n[2] not found\n**Answer:** Yes\n"
+        return CallResult({"choices": [{"message": {"content": reply}}]}, 3e-6, False, 1.0)
+
+
+def test_a_notes_prompt_scores_the_answer_line_and_keeps_the_notes(toy_raw: Path) -> None:
+    dataset = load_dataset(toy_raw)
+    query, article = dataset.queries[0], dataset.articles[0]
+    chunk = Chunk(f"{article.doc_id}:000", article.doc_id, 0, 0, 1, 1, "text 0")
+    excerpts = excerpts_for([chunk], {article.doc_id: article})
+    gateway = _NotesGateway()
+    pipeline = GeneratingPipeline(
+        gateway,
+        OFF,
+        RAG_V3,
+        256,
+        "rag",
+        retriever=_CountingOracle((chunk.chunk_id,)),
+        context_k=1,
+        excerpts=excerpts,
+    )
+    output = asyncio.run(pipeline.run(query))
+    assert output.answer == "Yes"
+    assert output.details == {
+        "answer_notes": "[1] Wired: rates rose on Oct 1\n[2] not found\n**Answer:** Yes"
+    }
+    assert gateway.calls[0][1]["messages"][1]["content"].endswith("Notes:")
+
+
+def test_agent_keeps_the_answer_notes(toy_raw: Path, tmp_path: Path) -> None:
+    query, api = _query(toy_raw, "Did Wired agree?"), _AgentAPI(tmp_path)
+
+    async def scenario() -> QueryOutput:
+        async with api.gateway() as gateway:
+            answerer = Answerer(gateway, RAG_V3, 256, 2, _EXCERPTS)
+            return await _agent(gateway, answerer=answerer).run(query)
+
+    output = asyncio.run(scenario())
+    assert output.answer == "No"
+    assert output.details is not None
+    assert output.details["answer_notes"] == "1: Wired rates rose\nAnswer: No"
+
+
+def test_a_refused_answer_is_an_abstention(toy_raw: Path, tmp_path: Path) -> None:
+    query, api = _query(toy_raw, "Did the unsayable happen?"), _AgentAPI(tmp_path)
+
+    async def scenario() -> tuple[list[str], QueryOutput]:
+        async with api.gateway() as gateway:
+            answerer = Answerer(gateway, RAG_V1, 64, 2, _EXCERPTS)
+            agent = _agent(gateway, answerer=answerer)
+            stages, _ = await _plan(agent, [query])
+            return stages, await agent.run(query)
+
+    stages, output = asyncio.run(scenario())
+    assert len(stages) == 3  # planning goes on past the refused answer
+    assert output.answer == NULL_ANSWER and output.details is not None
+    assert "inappropriate content" in output.details["answer_refused"]
+    assert api.chats(RAG_V1.system) == 1

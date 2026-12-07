@@ -18,7 +18,7 @@ from app.agent.graph import Correction, build_graph
 from app.agent.prompts import get_check_prompt, get_decompose_prompt
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
-from app.data.multihop import Article, Query
+from app.data.multihop import NULL_ANSWER, Article, Query
 from app.eval.config import (
     BM25,
     DenseRetrieval,
@@ -317,10 +317,19 @@ class Answerer:
         messages = self.prompt.messages(question, excerpts)
         return chat_body(GENERATOR, messages, max_tokens=self.max_tokens)
 
-    async def answer(self, question: str, ranking: Sequence[str]) -> tuple[str, float]:
-        """Return the stripped answer and its cost (cache hits cost $0)."""
+    async def reply(self, question: str, ranking: Sequence[str]) -> tuple[str, float]:
+        """Return the model's whole reply and its cost (cache hits cost $0)."""
         result = await self.gateway.chat(Category.GENERATION, self.body(question, ranking))
-        return result.text.strip(), result.cost_usd
+        return result.text, result.cost_usd
+
+    async def answer(self, question: str, ranking: Sequence[str]) -> tuple[str, float]:
+        """Return the short answer (see ``Prompt.final_answer``) and its cost."""
+        reply, cost = await self.reply(question, ranking)
+        return self.prompt.final_answer(reply), cost
+
+    def notes(self, reply: str) -> dict[str, str]:
+        """Return the reply as ``answer_notes`` for the details, if the prompt writes notes."""
+        return {"answer_notes": reply.strip()} if self.prompt.answer_marker else {}
 
 
 class AgentPipeline:
@@ -344,8 +353,8 @@ class AgentPipeline:
     they are sent it simulates again, until every question runs from the cache. A query's
     cost is what its calls cost when sent.
 
-    A question or check the provider's content filter refuses (HTTP 403) is searched
-    as-is or left unchecked; the refusal is kept in the query's ``details``.
+    A question, check or answer the provider's content filter refuses (HTTP 403) is
+    searched as-is, left unchecked or abstained on; the refusal is kept in ``details``.
     """
 
     def __init__(
@@ -379,11 +388,22 @@ class AgentPipeline:
         self._calls: dict[str, PlannedCalls] = {}
         self._paid: dict[str, float] = {}
         self._stages = 0
-        answer = answerer.answer if answerer is not None else None
+        self._notes: dict[str, dict[str, str]] = {}
+        answer = self._answer if answerer is not None else None
         correction = (
             Correction(self._check, self._research, max_rounds) if checker is not None else None
         )
         self._graph = build_graph(self._decompose, self._retrieve, answer, correction)
+
+    async def _answer(self, question: str, ranking: tuple[str, ...]) -> tuple[str, float]:
+        assert self._answerer is not None
+        try:
+            reply, cost = await self._answerer.reply(question, ranking)
+        except PermissionDeniedError as error:
+            self._refused.setdefault(question, {})["answer_refused"] = error.message
+            return NULL_ANSWER, 0.0
+        self._notes[question] = self._answerer.notes(reply)
+        return self._answerer.prompt.final_answer(reply), cost
 
     async def _decompose(self, question: str) -> tuple[tuple[str, ...], float]:
         try:
@@ -512,6 +532,7 @@ class AgentPipeline:
         if self._checker is not None:
             details["trail"] = state["trail"]
         details.update(self._refused.get(query.query, {}))
+        details.update(self._notes.get(query.query, {}))
         cost = state["cost_usd"] + paid
         return QueryOutput(state["ranking"], state.get("answer"), cost, details)
 
@@ -584,8 +605,10 @@ class GeneratingPipeline:
             self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
         ):
             ranking, retrieval_cost = await self._retrieve(query)
-            answer, cost = await self._answerer.answer(query.query, ranking or ())
-        return QueryOutput(ranking, answer, cost + retrieval_cost)
+            reply, cost = await self._answerer.reply(query.query, ranking or ())
+        answer = self._answerer.prompt.final_answer(reply)
+        details = self._answerer.notes(reply) or None
+        return QueryOutput(ranking, answer, cost + retrieval_cost, details)
 
 
 def excerpts_for(chunks: Sequence[Chunk], articles: Mapping[str, Article]) -> dict[str, Excerpt]:

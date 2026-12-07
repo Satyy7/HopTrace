@@ -1,0 +1,25 @@
+name = "rag-agent-decompose-hybrid-lead8-v4"
+description = "Agent RAG: the generator splits each question into up to 4 search queries (decompose-v2: outlet names and dates copied exactly), and the question plus each query gets dense-qwen3-outlet-date-quota-hybrid-w25 retrieval; the question's top 8 chunks first, then rankings interleaved round-robin; the top 10 chunks go to the generator (rag-v4: at most 4 short evidence notes, one per report, then the answer line)."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[retrieval.hybrid]
+rrf_k = 60
+bm25_weight = 0.25
+
+[agent]
+decompose_prompt = "decompose-v2"
+max_claims = 4
+max_tokens = 160
+question_lead = 8
+
+[generation]
+prompt = "rag-v4"
+max_tokens = 256
+context_k = 10
