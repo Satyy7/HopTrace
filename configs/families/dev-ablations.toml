@@ -1,0 +1,170 @@
+name = "dev-ablations"
+description = """Every paired comparison on the dev split behind a reported claim, each on the metric \
+the claim rests on: answer correctness for answer runs, doc_complete@10 (and chunk_complete@10 \
+where a claim is about chunks) for retrieval runs. Chunk metrics are not compared across chunk \
+sets of different chunk sizes. Exact duplicates of a comparison are listed once."""
+alpha = 0.05
+
+# Headline: the best pipeline against the baselines
+[[test]]
+label = "best pipeline vs closed-book"
+compare = "compare-20261207T102308Z"
+metric = "answer_correct"
+
+[[test]]
+label = "best pipeline vs naive RAG"
+compare = "compare-20261207T102303Z"
+metric = "answer_correct"
+
+[[test]]
+label = "best retrieval vs naive dense"
+compare = "compare-20261207T102303Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "best retrieval vs naive dense"
+compare = "compare-20261207T102303Z"
+metric = "chunk_complete@10"
+
+# Answer accuracy (exact McNemar on per-query correctness; pending answers count as wrong)
+[[test]]
+label = "naive RAG vs closed-book"
+compare = "compare-20261206T174826Z"
+metric = "answer_correct"
+
+[[test]]
+label = "outlet quota (answers)"
+compare = "compare-20261207T063507Z"
+metric = "answer_correct"
+
+[[test]]
+label = "Qwen3 embedder (answers)"
+compare = "compare-20261207T070552Z"
+metric = "answer_correct"
+
+[[test]]
+label = "date quota (answers)"
+compare = "compare-20261207T073048Z"
+metric = "answer_correct"
+
+[[test]]
+label = "rag-v2 prompt (answers)"
+compare = "compare-20261207T073852Z"
+metric = "answer_correct"
+
+[[test]]
+label = "128-token chunks (answers)"
+compare = "compare-20261207T081557Z"
+metric = "answer_correct"
+
+[[test]]
+label = "hybrid BM25 w0.25 (answers)"
+compare = "compare-20261207T101030Z"
+metric = "answer_correct"
+
+[[test]]
+label = "one chunk per article (answers)"
+compare = "compare-20261207T101037Z"
+metric = "answer_correct"
+
+# Retrieval: all evidence articles in the top 10 distinct articles
+[[test]]
+label = "outlet filter, bge"
+compare = "compare-20261206T181943Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "outlet quota, bge"
+compare = "compare-20261206T181948Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "outlet quota vs filter, bge"
+compare = "compare-20261206T181953Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "Qwen3 vs bge, plain"
+compare = "compare-20261207T070049Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "Qwen3 vs bge, outlet quota"
+compare = "compare-20261207T070054Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "date quota"
+compare = "compare-20261207T072824Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "128-token chunks"
+compare = "compare-20261207T102142Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "512-token chunks"
+compare = "compare-20261207T102148Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1, plain dense"
+compare = "compare-20261207T092013Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1"
+compare = "compare-20261207T092444Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.5"
+compare = "compare-20261207T092451Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.25"
+compare = "compare-20261207T092459Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "contextual headers, plain dense"
+compare = "compare-20261207T094454Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "contextual headers"
+compare = "compare-20261207T094505Z"
+metric = "doc_complete@10"
+
+# Retrieval: all evidence chunks in the top 10 chunks (same chunk set only)
+[[test]]
+label = "date quota"
+compare = "compare-20261207T072824Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1, plain dense"
+compare = "compare-20261207T092013Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.25"
+compare = "compare-20261207T092459Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "one chunk per article"
+compare = "compare-20261207T095249Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "two chunks per article"
+compare = "compare-20261207T095304Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "three chunks per article"
+compare = "compare-20261207T095318Z"
+metric = "chunk_complete@10"

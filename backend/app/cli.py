@@ -50,6 +50,7 @@ from app.eval.compare import (
 )
 from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
+from app.eval.holm import holm_table, load_family
 from app.eval.pipelines import (
     DenseInputs,
     UpstreamNotCachedError,
@@ -677,6 +678,23 @@ def _compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _holm(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    result = holm_table(settings.runs_dir, load_family(Path(args.family)))
+    print(f"{result['family']}: {len(result['tests'])} tests, Holm at alpha {result['alpha']}")
+    for row in result["tests"]:
+        low, high = row["diff_ci95"]
+        mark = "*" if row["significant"] else " "
+        print(
+            f"  {mark} {row['label'][:44]:44s} {row['metric']:17s} {row['diff']:+.3f} "
+            f"[{low:+.3f}, {high:+.3f}]  p={format_p_value(row['p']):>8s}  "
+            f"Holm p={format_p_value(row['p_holm']):>8s}"
+        )
+    run_id, path = write_run_artifact(settings.runs_dir, "holm", "holm", result)
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _runs(args: argparse.Namespace) -> int:
     with RunStore(get_settings().runs_dir) as store:
         rows = store.runs(split=args.split, metric=args.metric)
@@ -820,6 +838,11 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")
     compare.add_argument("run_b", help="candidate run_id")
     compare.set_defaults(func=_compare)
+    holm = sub.add_parser(
+        "holm", help="Holm-corrected p-values for a declared family of compare results"
+    )
+    holm.add_argument("family", help="family TOML, e.g. configs/families/dev-ablations.toml")
+    holm.set_defaults(func=_holm)
     runs = sub.add_parser("runs", help="list eval runs with one metric (reads runs/ via DuckDB)")
     runs.add_argument("--split", choices=[str(s) for s in Split], default=None)
     runs.add_argument("--metric", choices=METRICS, default="doc_complete@10")

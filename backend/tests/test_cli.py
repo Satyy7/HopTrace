@@ -736,6 +736,18 @@ def test_compare_and_report_two_toy_runs(
     assert main(["compare", random_run, "missing-run"]) == 2
     assert "no eval run 'missing-run'" in capsys.readouterr().err
 
+    [compare_id] = [p.stem for p in (tmp_path / "runs" / "compare").glob("compare-*.json")]
+    family = tmp_path / "toy.toml"
+    family.write_text(
+        f'name = "toy"\n[[test]]\nlabel = "oracle vs random"\ncompare = "{compare_id}"\n'
+        'metric = "doc_complete@10"\n',
+        encoding="utf-8",
+    )
+    assert main(["holm", str(family)]) == 0
+    out = capsys.readouterr().out
+    assert "toy: 1 tests, Holm at alpha 0.05" in out and "oracle vs random" in out
+    assert len(list((tmp_path / "runs" / "holm").glob("holm-*.json"))) == 1
+
     assert main(["report", "--baseline", random_run]) == 0
     out = capsys.readouterr().out
     assert "# HopTrace eval report: dev split" in out
