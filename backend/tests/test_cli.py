@@ -672,6 +672,19 @@ def test_agent_eval_preflights_each_stage_before_sending_it(
     assert "question decomposition" not in capsys.readouterr().out
     assert len(openrouter_api.sent) == sent
 
+    # With [generation] the graph also answers; retrieval stages are already cached.
+    answering = tmp_path / "agent-rag.toml"
+    answering.write_text(
+        config.read_text("utf-8").replace('"agent"', '"agent-rag"')
+        + '[generation]\nprompt = "rag-v1"\ncontext_k = 3\n',
+        encoding="utf-8",
+    )
+    assert main(["eval", str(answering), "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (generation, upper bound: full max_tokens output): 8 calls, 4 cached" in out
+    assert "agent-rag on dev: 4 queries, 0 errors" in out and "answer accuracy" in out
+    assert chats() == 8  # four decompositions, then four answers
+
 
 def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(
     toy_raw: Path,

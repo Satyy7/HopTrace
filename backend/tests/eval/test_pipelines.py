@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -26,7 +26,8 @@ from app.eval.config import (
     RunConfig,
 )
 from app.eval.pipelines import (
-    AgentRetriever,
+    AgentPipeline,
+    Answerer,
     DenseInputs,
     DensePipeline,
     GeneratingPipeline,
@@ -45,7 +46,7 @@ from app.gateway.budget import Category
 from app.gateway.client import CallResult
 from app.gateway.models import GENERATOR
 from app.gateway.tracing import Tracer
-from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1
+from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1, Excerpt
 from app.retrieval.index import DenseIndex
 from app.retrieval.lexical import BM25Index
 from app.retrieval.outlets import OutletMatcher
@@ -360,10 +361,10 @@ class _TextRankings:
         return self.RANKINGS[key]
 
 
-def _agent(depth: int = 10, include_question: bool = True) -> tuple[AgentRetriever, _AgentGateway]:
+def _agent(depth: int = 10, include_question: bool = True) -> tuple[AgentPipeline, _AgentGateway]:
     gateway = _AgentGateway()
     decomposer = Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4)  # type: ignore[arg-type]
-    agent = AgentRetriever(
+    agent = AgentPipeline(
         _TextRankings(),  # type: ignore[arg-type]
         depth,
         decomposer,
@@ -434,6 +435,46 @@ def test_refused_decomposition_falls_back_to_the_question(toy_raw: Path) -> None
     }
 
 
+def test_agent_with_an_answerer_plans_three_stages_then_answers(toy_raw: Path) -> None:
+    query = load_dataset(toy_raw).queries[0].model_copy(update={"query": "Did Wired agree?"})
+    gateway = _AgentGateway()
+    excerpt = Excerpt("Wired", datetime(2023, 10, 1, tzinfo=UTC), "Rates", "Rates rose.")
+    ids = {cid for ranking in _TextRankings.RANKINGS.values() for cid in ranking}
+    answerer = Answerer(gateway, RAG_V1, 64, 2, dict.fromkeys(ids, excerpt))  # type: ignore[arg-type]
+    agent = AgentPipeline(
+        _TextRankings(),  # type: ignore[arg-type]
+        10,
+        Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4),  # type: ignore[arg-type]
+        GatewayEmbedder(gateway),  # type: ignore[arg-type]
+        answerer=answerer,
+        tracer=OFF,
+        name="agent-rag",
+    )
+
+    async def scenario() -> tuple[list[str], list, QueryOutput]:
+        stages = []
+        while True:
+            try:
+                planned = await agent.planned_calls([query])
+            except StagePendingError as pending:
+                stages.append(pending.stage)
+                await pending.send()
+                continue
+            return stages, planned, await agent.run(query)
+
+    stages, planned, output = asyncio.run(scenario())
+    assert stages == ["question decomposition", "search-query embeddings"]
+    assert [c for c, _ in planned] == [
+        Category.GENERATION,
+        Category.EMBEDDINGS,
+        Category.GENERATION,
+    ]
+    assert planned[2][1] == answerer.body(query.query, output.chunk_ids or ())
+    assert output.answer == "Wired on rates\nFortune on rates"
+    assert output.cost_usd == pytest.approx(2e-6 + 1e-7 + 2e-6)  # each stage counted once
+    assert sum(c is Category.GENERATION for c, _ in gateway.sent) == 2  # no repeats
+
+
 def test_agent_config_needs_a_gateway_and_dense_retrieval(toy_raw: Path) -> None:
     config = RunConfig(
         name="agent",
@@ -445,7 +486,24 @@ def test_agent_config_needs_a_gateway_and_dense_retrieval(toy_raw: Path) -> None
     with pytest.raises(ValueError, match="pass a gateway and dense inputs"):
         build_pipeline(config, [], {}, dense=dense)
     pipeline = build_pipeline(config, [], {}, dense=dense, gateway=_AgentGateway())  # type: ignore[arg-type]
-    assert isinstance(pipeline, AgentRetriever)
+    assert isinstance(pipeline, AgentPipeline)
+
+    answering = config.model_copy(
+        update={"generation": Generation(prompt="rag-v1", context_k=10), "name": "agent-rag"}
+    )
+    with pytest.raises(ValueError, match="pass a tracer and articles"):
+        build_pipeline(answering, [], {}, dense=dense, gateway=_AgentGateway())  # type: ignore[arg-type]
+    articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
+    pipeline = build_pipeline(
+        answering,
+        [],
+        {},
+        dense=dense,
+        gateway=_AgentGateway(),
+        tracer=OFF,
+        articles=articles,  # type: ignore[arg-type]
+    )
+    assert isinstance(pipeline, AgentPipeline)
 
 
 def test_chunk_metadata_is_outlet_and_utc_day(toy_raw: Path) -> None:

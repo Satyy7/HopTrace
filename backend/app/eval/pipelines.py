@@ -3,7 +3,8 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from datetime import UTC
 from itertools import chain, zip_longest
 from typing import Any, Literal, Protocol
@@ -295,15 +296,44 @@ class RerankPipeline:
         return QueryOutput(reranked, None, result.cost_usd)
 
 
-class AgentRetriever:
-    """Decomposes each question into search queries and retrieves for each one.
+@dataclass(frozen=True)
+class Answerer:
+    """Asks the generator for a short answer, given the top ``context_k`` chunks.
 
-    Runs the agent graph (decompose -> retrieve). Every query, and the question itself if
-    ``include_question``, is embedded in one request and gets the full dense retrieval;
-    the rankings are interleaved round-robin (question first), deduplicated and cut to the
-    dense pipeline's depth. Planning is staged: the embedding requests depend on the
-    decomposition, so until every decomposition is cached ``planned_calls`` raises
-    ``StagePendingError`` with the decomposition calls.
+    With ``context_k = 0`` the prompt gets no excerpts (the closed-book baseline).
+    """
+
+    gateway: Gateway
+    prompt: Prompt
+    max_tokens: int
+    context_k: int = 0
+    excerpts: Mapping[str, Excerpt] = field(default_factory=dict)
+
+    def body(self, question: str, ranking: Sequence[str]) -> dict[str, Any]:
+        """Build the chat request for ``question`` with the first ``context_k`` chunks."""
+        excerpts = [self.excerpts[cid] for cid in ranking[: self.context_k]]
+        messages = self.prompt.messages(question, excerpts)
+        return chat_body(GENERATOR, messages, max_tokens=self.max_tokens)
+
+    async def answer(self, question: str, ranking: Sequence[str]) -> tuple[str, float]:
+        """Return the stripped answer and its cost (cache hits cost $0)."""
+        result = await self.gateway.chat(Category.GENERATION, self.body(question, ranking))
+        return result.text.strip(), result.cost_usd
+
+
+class AgentPipeline:
+    """The agent: decompose the question, retrieve for each search query, then answer.
+
+    Runs the agent graph (decompose -> retrieve, then -> answer when an ``answerer`` is
+    given). Every search query, and the question itself if ``include_question``, is
+    embedded in one request and gets the full dense retrieval; the rankings are interleaved
+    round-robin (question first), deduplicated and cut to ``depth``.
+
+    Planning is staged, because later calls depend on earlier results: until every
+    decomposition is cached, ``planned_calls`` raises ``StagePendingError`` with those
+    calls; when answering, it does the same for the embedding calls, whose results decide
+    the answer prompts. Decompositions and rankings are memoized per question, so planning
+    and the run share them; each query's cost counts every stage once.
 
     A question the provider's content filter refuses to decompose (HTTP 403) is searched
     as-is; the refusal is kept in the query's ``details``.
@@ -317,17 +347,25 @@ class AgentRetriever:
         embedder: GatewayEmbedder,
         *,
         include_question: bool = True,
+        answerer: Answerer | None = None,
+        tracer: Tracer | None = None,
+        name: str = "agent",
     ) -> None:
-        """Retrieve with ``dense``; split questions with ``decomposer``; embed with ``embedder``."""
+        """Retrieve with ``dense``; split questions with ``decomposer``; embed with ``embedder``.
+
+        ``tracer`` and ``name`` label one root trace per query (sampled, quota-checked).
+        """
         self._dense, self._depth = dense, depth
         self._decomposer, self._embedder = decomposer, embedder
-        self._include_question = include_question
+        self._include_question, self._answerer = include_question, answerer
+        self._tracer, self._name = tracer, name
         self._claims: dict[str, tuple[tuple[str, ...], float]] = {}
         self._refused: dict[str, str] = {}
-        self._graph = build_graph(self._decompose, self._retrieve)
+        self._rankings: dict[str, tuple[tuple[str, ...], float]] = {}
+        answer = answerer.answer if answerer is not None else None
+        self._graph = build_graph(self._decompose, self._retrieve, answer)
 
     async def _decompose(self, question: str) -> tuple[tuple[str, ...], float]:
-        """Memoized per question, so planning and the run share one call."""
         if question not in self._claims:
             try:
                 self._claims[question] = await self._decomposer.claims(question)
@@ -342,53 +380,87 @@ class AgentRetriever:
     async def _retrieve(
         self, question: str, claims: tuple[str, ...]
     ) -> tuple[tuple[str, ...], float]:
-        texts = self._texts(question, claims)
-        vectors, cost = await self._embedder.embed_queries_with_cost(texts)
-        rankings = await asyncio.gather(
-            *(self._dense.ranking(t, v) for t, v in zip(texts, vectors, strict=True))
-        )
-        merged = (cid for cid in chain.from_iterable(zip_longest(*rankings)) if cid is not None)
-        return tuple(dict.fromkeys(merged))[: self._depth], cost
-
-    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
-        """List the decomposition calls and, once those are cached, the embedding calls."""
-        decompositions = [(Category.GENERATION, self._decomposer.body(q.query)) for q in queries]
-        gateway = self._decomposer.gateway
-        done = [
-            q.query in self._claims or gateway.is_cached(b)
-            for q, (_, b) in zip(queries, decompositions, strict=True)
-        ]
-        if not all(done):
-            raise StagePendingError(
-                "question decomposition", decompositions, lambda: self._decompose_all(queries)
+        if question not in self._rankings:
+            texts = self._texts(question, claims)
+            vectors, cost = await self._embedder.embed_queries_with_cost(texts)
+            rankings = await asyncio.gather(
+                *(self._dense.ranking(t, v) for t, v in zip(texts, vectors, strict=True))
             )
-        await self._decompose_all(queries)
-        embeddings = [
-            (Category.EMBEDDINGS, body)
-            for q in queries
-            for body in self._embedder.query_bodies(self._texts(q.query, self._claims[q.query][0]))
-        ]
-        sent = [
-            c for q, c in zip(queries, decompositions, strict=True) if q.query not in self._refused
-        ]
-        return sent + embeddings
+            rounds = chain.from_iterable(zip_longest(*rankings))
+            merged = dict.fromkeys(cid for cid in rounds if cid is not None)
+            self._rankings[question] = (tuple(merged)[: self._depth], cost)
+        return self._rankings[question]
 
-    async def _decompose_all(self, queries: Sequence[Query]) -> None:
+    async def _each(self, queries: Sequence[Query], step: Callable[[str], Awaitable[Any]]) -> None:
         semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
 
         async def one(question: str) -> None:
             async with semaphore:
-                await self._decompose(question)
+                await step(question)
 
         await asyncio.gather(*(one(q.query) for q in queries))
 
+    async def _retrieve_question(self, question: str) -> None:
+        await self._retrieve(question, (await self._decompose(question))[0])
+
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
+        """List every paid call, raising ``StagePendingError`` for an uncached stage."""
+        gateway = self._decomposer.gateway
+        decompositions = [(Category.GENERATION, self._decomposer.body(q.query)) for q in queries]
+        if not all(
+            q.query in self._claims or gateway.is_cached(body)
+            for q, (_, body) in zip(queries, decompositions, strict=True)
+        ):
+            raise StagePendingError(
+                "question decomposition",
+                decompositions,
+                lambda: self._each(queries, self._decompose),
+            )
+        await self._each(queries, self._decompose)
+        sent = [
+            c for q, c in zip(queries, decompositions, strict=True) if q.query not in self._refused
+        ]
+        per_query = {
+            q.query: self._embedder.query_bodies(self._texts(q.query, self._claims[q.query][0]))
+            for q in queries
+        }
+        embeddings = [(Category.EMBEDDINGS, b) for bodies in per_query.values() for b in bodies]
+        if self._answerer is None:
+            return sent + embeddings
+        if not all(
+            question in self._rankings or all(gateway.is_cached(b) for b in bodies)
+            for question, bodies in per_query.items()
+        ):
+            raise StagePendingError(
+                "search-query embeddings",
+                embeddings,
+                lambda: self._each(queries, self._retrieve_question),
+            )
+        await self._each(queries, self._retrieve_question)
+        answers = [
+            (Category.GENERATION, self._answerer.body(q.query, self._rankings[q.query][0]))
+            for q in queries
+        ]
+        return sent + embeddings + answers
+
     async def run(self, query: Query) -> QueryOutput:
-        """Return the merged ranking; ``details`` holds the search queries."""
-        state = await self._graph.ainvoke({"question": query.query, "cost_usd": 0.0})
+        """Return the merged ranking and, with an answerer, the answer.
+
+        ``details`` holds the search queries (and a content-filter refusal, if any).
+        """
+        trace = (
+            self._tracer.root(
+                self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
+            )
+            if self._tracer is not None
+            else nullcontext()
+        )
+        with trace:
+            state = await self._graph.ainvoke({"question": query.query, "cost_usd": 0.0})
         details: dict[str, Any] = {"claims": list(state["claims"])}
         if query.query in self._refused:
             details["decompose_refused"] = self._refused[query.query]
-        return QueryOutput(state["ranking"], None, state["cost_usd"], details)
+        return QueryOutput(state["ranking"], state.get("answer"), state["cost_usd"], details)
 
 
 class GeneratingPipeline:
@@ -416,10 +488,9 @@ class GeneratingPipeline:
         excerpts: Mapping[str, Excerpt] | None = None,
     ) -> None:
         """Generate through ``gateway``; ``name`` labels the per-query traces."""
-        self._gateway, self._tracer = gateway, tracer
-        self._prompt, self._max_tokens, self._name = prompt, max_tokens, name
-        self._retriever, self._context_k = retriever, context_k
-        self._excerpts = excerpts or {}
+        self._gateway, self._tracer, self._name = gateway, tracer, name
+        self._answerer = Answerer(gateway, prompt, max_tokens, context_k, excerpts or {})
+        self._retriever = retriever
         self._rankings: dict[str, tuple[tuple[str, ...], float]] = {}
 
     async def _retrieve(self, query: Query) -> tuple[tuple[str, ...] | None, float]:
@@ -431,11 +502,6 @@ class GeneratingPipeline:
         output = await self._retriever.run(query)
         self._rankings[query.qid] = (output.chunk_ids or (), output.cost_usd)
         return self._rankings[query.qid]
-
-    def _body(self, query: Query, ranking: tuple[str, ...] | None) -> dict[str, Any]:
-        excerpts = [self._excerpts[cid] for cid in (ranking or ())[: self._context_k]]
-        messages = self._prompt.messages(query.query, excerpts)
-        return chat_body(GENERATOR, messages, max_tokens=self._max_tokens)
 
     async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
         """List the retriever's paid calls, then one generator call per query with its context.
@@ -454,7 +520,7 @@ class GeneratingPipeline:
         async def plan(query: Query) -> dict[str, Any]:
             async with semaphore:
                 ranking, _ = await self._retrieve(query)
-                return self._body(query, ranking)
+                return self._answerer.body(query.query, ranking or ())
 
         bodies = await asyncio.gather(*(plan(q) for q in queries))
         return upstream + [(Category.GENERATION, body) for body in bodies]
@@ -465,8 +531,8 @@ class GeneratingPipeline:
             self._name, kind="eval", sample_key=query.qid, inputs={"question": query.query}
         ):
             ranking, retrieval_cost = await self._retrieve(query)
-            result = await self._gateway.chat(Category.GENERATION, self._body(query, ranking))
-        return QueryOutput(ranking, result.text.strip(), result.cost_usd + retrieval_cost)
+            answer, cost = await self._answerer.answer(query.query, ranking or ())
+        return QueryOutput(ranking, answer, cost + retrieval_cost)
 
 
 def excerpts_for(chunks: Sequence[Chunk], articles: Mapping[str, Article]) -> dict[str, Excerpt]:
@@ -555,6 +621,41 @@ def _retriever(
             return None
 
 
+def _agent_pipeline(
+    config: RunConfig,
+    retriever: Pipeline | None,
+    gateway: Gateway | None,
+    tracer: Tracer | None,
+    chunks: Sequence[Chunk],
+    articles: Mapping[str, Article] | None,
+) -> AgentPipeline:
+    agent, generation = config.agent, config.generation
+    if agent is None or gateway is None or not isinstance(retriever, DensePipeline):
+        raise ValueError(f"{config.name} runs the agent: pass a gateway and dense inputs")
+    answerer = None
+    if generation is not None:
+        if tracer is None or articles is None:
+            raise ValueError(f"{config.name} answers with the agent: pass a tracer and articles")
+        prompt = get_prompt(generation.prompt)
+        excerpts = excerpts_for(chunks, articles)
+        answerer = Answerer(
+            gateway, prompt, generation.max_tokens, generation.context_k or 0, excerpts
+        )
+    decomposer = Decomposer(
+        gateway, get_decompose_prompt(agent.decompose_prompt), agent.max_tokens, agent.max_claims
+    )
+    return AgentPipeline(
+        retriever,
+        config.retrieval_depth,
+        decomposer,
+        GatewayEmbedder(gateway),
+        include_question=agent.include_question,
+        answerer=answerer,
+        tracer=tracer,
+        name=config.name,
+    )
+
+
 def build_pipeline(
     config: RunConfig,
     chunks: Sequence[Chunk],
@@ -573,29 +674,14 @@ def build_pipeline(
     ``articles``; the agent needs a gateway and dense inputs.
     """
     retriever = _retriever(config, chunks, gold, dense, articles)
-    if config.agent is not None:
-        if gateway is None or not isinstance(retriever, DensePipeline):
-            raise ValueError(f"{config.name} runs the agent: pass a gateway and dense inputs")
-        agent = config.agent
-        decomposer = Decomposer(
-            gateway,
-            get_decompose_prompt(agent.decompose_prompt),
-            agent.max_tokens,
-            agent.max_claims,
-        )
-        retriever = AgentRetriever(
-            retriever,
-            config.retrieval_depth,
-            decomposer,
-            GatewayEmbedder(gateway),
-            include_question=agent.include_question,
-        )
     if config.rerank is not None and retriever is not None:
         if gateway is None or articles is None:
             raise ValueError(f"{config.name} reranks: pass a gateway and the articles")
         documents = {cid: rerank_document(e) for cid, e in excerpts_for(chunks, articles).items()}
         retriever = RerankPipeline(retriever, gateway, config.rerank, documents)
     generation = config.generation
+    if config.agent is not None:
+        return _agent_pipeline(config, retriever, gateway, tracer, chunks, articles)
     if generation is None:
         if retriever is None:
             raise ValueError(f"{config.name} neither retrieves nor generates")
