@@ -309,6 +309,16 @@ def test_eval_end_to_end_on_toy_data(
     assert main(["eval", str(config), "--split", "test"]) == 2
     assert "HOPTRACE_ALLOW_TEST_SPLIT=1" in capsys.readouterr().err
 
+    # Keyword retrieval runs in process: no vector store, no gateway.
+    bm25 = tmp_path / "bm25.toml"
+    bm25.write_text(
+        f'name = "bm25"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "bm25"\n', encoding="utf-8"
+    )
+    assert main(["eval", str(bm25), "--dry-run"]) == 0
+    assert "pre-flight: no paid calls" in capsys.readouterr().out
+    assert main(["eval", str(bm25), "--split", "dev"]) == 0
+    assert "bm25 on dev: 4 queries, 0 errors" in capsys.readouterr().out
+
     # Raw data that no longer matches the chunk set is refused.
     corpus = toy_raw / "corpus.json"
     corpus.write_text(corpus.read_text("utf-8") + " ", encoding="utf-8")

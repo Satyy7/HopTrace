@@ -5,8 +5,10 @@ from pydantic import ValidationError
 
 from app.config import REPO_ROOT
 from app.eval.config import (
+    BM25,
     DenseRetrieval,
     Generation,
+    Hybrid,
     NoRetrieval,
     OracleRetrieval,
     RandomRetrieval,
@@ -47,7 +49,8 @@ def test_hash_ignores_layout_but_not_values(tmp_path: Path) -> None:
     "text",
     [
         BASE + '[retrieval]\nkind = "oracle"\ntypo = 1\n',  # unknown key
-        BASE + '[retrieval]\nkind = "bm25"\n',  # unknown kind
+        BASE + '[retrieval]\nkind = "sparse"\n',  # unknown kind
+        BASE + '[retrieval]\nkind = "dense"\n[retrieval.hybrid]\nbm25_weight = 0\n',
         'name = "Bad Name"\nchunkset = "chunks-0123456789ab"\n[retrieval]\nkind = "oracle"\n',
         BASE + 'retrieval_depth = 0\n[retrieval]\nkind = "oracle"\n',
     ],
@@ -144,3 +147,22 @@ def test_rerank_section_is_checked_against_retrieval() -> None:
         )
     with pytest.raises(ValidationError):
         Rerank(model="qwen/qwen3-reranker-8b")
+
+
+def test_bm25_and_hybrid_sections(tmp_path: Path) -> None:
+    lexical = load_config(_write(tmp_path, BASE + '[retrieval]\nkind = "bm25"\n'))
+    assert lexical.canonical()["retrieval"] == {"kind": "bm25", "bm25": {"k1": 1.2, "b": 0.75}}
+    hybrid = load_config(
+        _write(
+            tmp_path,
+            BASE + '[retrieval]\nkind = "dense"\n[retrieval.hybrid]\nbm25_weight = 0.25\n',
+        )
+    )
+    assert hybrid.retrieval == DenseRetrieval(kind="dense", hybrid=Hybrid(bm25_weight=0.25))
+    assert hybrid.canonical()["retrieval"]["hybrid"] == {
+        "bm25": {"k1": 1.2, "b": 0.75},
+        "rrf_k": 60,
+        "bm25_weight": 0.25,
+    }
+    with pytest.raises(ValidationError):
+        Hybrid(bm25=BM25(b=1.5))

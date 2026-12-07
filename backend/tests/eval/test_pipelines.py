@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ from app.data.multihop import load_dataset
 from app.eval.config import (
     DenseRetrieval,
     Generation,
+    Hybrid,
+    LexicalRetrieval,
     NoRetrieval,
     OracleRetrieval,
     Rerank,
@@ -20,10 +23,12 @@ from app.eval.pipelines import (
     DenseInputs,
     DensePipeline,
     GeneratingPipeline,
+    LexicalPipeline,
     QueryOutput,
     RerankPipeline,
     UpstreamNotCachedError,
     build_pipeline,
+    chunk_metadata,
     excerpts_for,
     rerank_document,
 )
@@ -33,6 +38,7 @@ from app.gateway.models import GENERATOR
 from app.gateway.tracing import Tracer
 from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1
 from app.retrieval.index import DenseIndex
+from app.retrieval.lexical import BM25Index
 from app.retrieval.outlets import OutletMatcher
 from app.retrieval.qdrant import QdrantStore, collection_name
 
@@ -203,6 +209,80 @@ def test_date_quota_puts_named_days_first(toy_raw: Path) -> None:
 )
 def test_outlet_modes(toy_raw: Path, mode, question, depth, filters, ranked) -> None:
     assert _outlet_run(toy_raw, mode, question, depth) == (filters, ranked)
+
+
+def _hybrid_run(toy_raw: Path, question: str, depth: int, mode=None) -> tuple:
+    # Only u3 (Fortune) and w2 (Wired) mention rates; u3 twice, so it ranks first.
+    texts = {"u1": "a", "w1": "b", "u2": "c", "f1": "d", "u3": "rates rates", "w2": "rates"}
+    sources = {"w1": "Wired", "w2": "Wired"}
+    lexical = BM25Index(
+        list(texts),
+        list(texts.values()),
+        [{"source": sources.get(cid, "Fortune"), "day": "2023-10-01"} for cid in texts],
+    )
+    query = load_dataset(toy_raw).queries[0].model_copy(update={"query": question})
+    store = _StubStore()
+    dense = DenseInputs(store, "c", {query.qid: np.zeros(3)})  # type: ignore[arg-type]
+    matcher = OutletMatcher(["Wired", "Fortune"]) if mode else None
+    pipeline = DensePipeline(dense, depth, mode, matcher, lexical=lexical)
+    return store.filters, asyncio.run(pipeline.run(query)).chunk_ids
+
+
+def test_hybrid_fuses_each_vector_search_with_a_keyword_search(toy_raw: Path) -> None:
+    # Dense u1, w1, u2, f1; BM25 u3, w2. RRF ties keep the dense ranking first.
+    filters, ranked = _hybrid_run(toy_raw, "Who expects rates to rise?", 4)
+    assert (filters, ranked) == ([None], ("u1", "u3", "w1", "w2"))
+    # Per outlet, BM25 is restricted like the vector search (u3 is Fortune's, so it drops):
+    # Wired fuses to w2, w1, w3; unfiltered to u1, u3, w1, w2; then round-robin.
+    filters, ranked = _hybrid_run(toy_raw, "Did Wired expect rates to rise?", 4, "quota")
+    assert (filters, ranked) == ([("Wired",), None], ("w2", "u1", "w1", "u3"))
+
+
+def _chunks_of(toy_raw: Path) -> tuple[list[Chunk], dict]:
+    articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
+    first, second = list(articles)[:2]
+    chunks = [
+        Chunk(f"{first}:000", first, 0, 0, 1, 2, "interest rates rose"),
+        Chunk(f"{second}:000", second, 0, 0, 1, 2, "a merger was announced"),
+    ]
+    return chunks, articles
+
+
+def test_bm25_config_ranks_chunks_by_keyword(toy_raw: Path) -> None:
+    chunks, articles = _chunks_of(toy_raw)
+    config = RunConfig(
+        name="bm25", chunkset="chunks-0123456789ab", retrieval=LexicalRetrieval(kind="bm25")
+    )
+    with pytest.raises(ValueError, match="pass the articles"):
+        build_pipeline(config, chunks, {})
+    pipeline = build_pipeline(config, chunks, {}, articles=articles)
+    assert isinstance(pipeline, LexicalPipeline)
+    query = load_dataset(toy_raw).queries[0].model_copy(update={"query": "Who announced a merger?"})
+    assert asyncio.run(pipeline.run(query)).chunk_ids == (chunks[1].chunk_id,)
+
+
+def test_hybrid_config_needs_the_articles_for_its_bm25_index(toy_raw: Path) -> None:
+    chunks, articles = _chunks_of(toy_raw)
+    config = RunConfig(
+        name="hybrid",
+        chunkset="chunks-0123456789ab",
+        retrieval=DenseRetrieval(kind="dense", hybrid=Hybrid(bm25_weight=0.25)),
+    )
+    dense = DenseInputs(_StubStore(), "c", {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pass the articles"):
+        build_pipeline(config, chunks, {}, dense=dense)
+    pipeline = build_pipeline(config, chunks, {}, dense=dense, articles=articles)
+    assert isinstance(pipeline, DensePipeline)
+
+
+def test_chunk_metadata_is_outlet_and_utc_day(toy_raw: Path) -> None:
+    chunks, articles = _chunks_of(toy_raw)
+    metadata = chunk_metadata(chunks, articles)
+    article = articles[chunks[0].doc_id]
+    assert metadata[chunks[0].chunk_id] == {
+        "source": article.source,
+        "day": article.published_at.astimezone(UTC).date().isoformat(),
+    }
 
 
 def test_outlet_mode_needs_matcher_and_articles(toy_raw: Path) -> None:

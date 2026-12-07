@@ -50,7 +50,12 @@ from app.eval.compare import (
 )
 from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
-from app.eval.pipelines import DenseInputs, UpstreamNotCachedError, build_pipeline
+from app.eval.pipelines import (
+    DenseInputs,
+    UpstreamNotCachedError,
+    build_pipeline,
+    chunk_metadata,
+)
 from app.eval.report import format_accuracy, render_report, select_runs
 from app.eval.runner import (
     DatasetMismatchError,
@@ -404,13 +409,8 @@ def _metadata(
     index: DenseIndex, chunks: Sequence[Chunk], articles: Mapping[str, Article]
 ) -> list[dict[str, str]]:
     """Each indexed chunk's outlet and UTC publication day, for the Qdrant payload."""
-    doc_of = {c.chunk_id: c.doc_id for c in chunks}
-    rows = []
-    for cid in index.chunk_ids:
-        article = articles[doc_of[cid]]
-        day = article.published_at.astimezone(UTC).date().isoformat()
-        rows.append({"source": article.source, "day": day})
-    return rows
+    metadata = chunk_metadata(chunks, articles)
+    return [metadata[cid] for cid in index.chunk_ids]
 
 
 async def _dense_inputs(

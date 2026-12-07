@@ -1,0 +1,7 @@
+name = "bm25"
+description = "Keyword baseline: BM25 (k1 1.2, b 0.75) over raw chunk text, lower-cased word tokens, stopwords removed, no stemming."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "bm25"

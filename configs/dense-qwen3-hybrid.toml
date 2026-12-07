@@ -1,0 +1,11 @@
+name = "dense-qwen3-hybrid"
+description = "dense-qwen3 fused with BM25 over the same chunks by reciprocal rank fusion (k 60)."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+
+[retrieval.hybrid]
+rrf_k = 60

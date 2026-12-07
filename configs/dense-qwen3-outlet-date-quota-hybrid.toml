@@ -1,0 +1,13 @@
+name = "dense-qwen3-outlet-date-quota-hybrid"
+description = "dense-qwen3-outlet-date-quota with every vector search (unfiltered, per outlet, per day) fused with a BM25 search under the same restriction (RRF, k 60)."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[retrieval.hybrid]
+rrf_k = 60

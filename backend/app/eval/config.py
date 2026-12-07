@@ -28,6 +28,33 @@ class RandomRetrieval(_Strict):
     seed: int = 0
 
 
+class BM25(_Strict):
+    """Okapi BM25 parameters (Lucene defaults)."""
+
+    k1: float = Field(default=1.2, gt=0, le=3)
+    b: float = Field(default=0.75, ge=0, le=1)
+
+
+class LexicalRetrieval(_Strict):
+    """Ranks chunks by BM25 keyword match on their text: the classic baseline."""
+
+    kind: Literal["bm25"]
+    bm25: BM25 = BM25()
+
+
+class Hybrid(_Strict):
+    """Fuse each dense ranking with a BM25 ranking under the same filters (RRF).
+
+    Every vector search (unfiltered, per outlet, per day) gets a keyword search with the
+    same restriction, and the two rankings are merged by reciprocal rank fusion, the BM25
+    ranking's votes scaled by ``bm25_weight`` (the dense ranking's weigh 1).
+    """
+
+    bm25: BM25 = BM25()
+    rrf_k: int = Field(default=60, ge=1, le=1000)
+    bm25_weight: float = Field(default=1.0, gt=0, le=1)
+
+
 class DenseRetrieval(_Strict):
     """Embeds the query and returns the nearest chunks from the content-hashed index.
 
@@ -41,12 +68,15 @@ class DenseRetrieval(_Strict):
 
     ``dates = "quota"`` adds, ahead of those, one ranking per publication day the question
     names (restricted to the named outlets, if any), interleaved the same way.
+
+    ``hybrid`` fuses every vector search with a BM25 search (see ``Hybrid``).
     """
 
     kind: Literal["dense"]
     embedder: Literal["bge-base-en-v1.5", "qwen3-embedding-8b"] = "bge-base-en-v1.5"
     outlets: Literal["filter", "quota"] | None = None
     dates: Literal["quota"] | None = None
+    hybrid: Hybrid | None = None
 
     @model_validator(mode="after")
     def _quota_modes(self) -> "DenseRetrieval":
@@ -62,7 +92,8 @@ class NoRetrieval(_Strict):
 
 
 Retrieval = Annotated[
-    OracleRetrieval | RandomRetrieval | DenseRetrieval | NoRetrieval, Field(discriminator="kind")
+    OracleRetrieval | RandomRetrieval | LexicalRetrieval | DenseRetrieval | NoRetrieval,
+    Field(discriminator="kind"),
 ]
 
 

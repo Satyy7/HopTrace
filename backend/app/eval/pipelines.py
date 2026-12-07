@@ -14,7 +14,9 @@ from app.data.chunking import Chunk
 from app.data.gold import GoldFact
 from app.data.multihop import Article, Query
 from app.eval.config import (
+    BM25,
     DenseRetrieval,
+    LexicalRetrieval,
     NoRetrieval,
     OracleRetrieval,
     RandomRetrieval,
@@ -27,6 +29,7 @@ from app.gateway.models import GENERATOR, RERANKERS, chat_body, rerank_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Excerpt, Prompt, get_prompt
 from app.retrieval.dates import find_days
+from app.retrieval.lexical import BM25Index, reciprocal_rank_fusion
 from app.retrieval.outlets import OutletMatcher
 from app.retrieval.qdrant import QdrantStore
 
@@ -110,12 +113,26 @@ class DenseInputs:
     query_vectors: Mapping[str, np.ndarray]
 
 
+class LexicalPipeline(_Free):
+    """Returns the ``depth`` chunks with the highest BM25 score for the question."""
+
+    def __init__(self, index: BM25Index, depth: int) -> None:
+        """Search ``index``."""
+        self._index, self._depth = index, depth
+
+    async def run(self, query: Query) -> QueryOutput:
+        """Return the best-matching chunk IDs, best first."""
+        return QueryOutput(tuple(self._index.search(query.query, self._depth)), None)
+
+
 class DensePipeline(_Free):
     """Returns the ``depth`` chunks nearest to the query vector (exact cosine search).
 
     With an outlet ``mode`` or ``dates`` (see ``DenseRetrieval``), questions that name
     outlets (found by ``outlets``) or publication days also search those outlets' or days'
-    chunks; every ranking is still ``depth`` long.
+    chunks; every ranking is still ``depth`` long. With a ``lexical`` index, every vector
+    search is fused with a BM25 search under the same restriction (RRF with ``rrf_k``, the
+    BM25 ranking weighted by ``bm25_weight``).
     """
 
     def __init__(
@@ -126,6 +143,9 @@ class DensePipeline(_Free):
         outlets: OutletMatcher | None = None,
         *,
         dates: bool = False,
+        lexical: BM25Index | None = None,
+        rrf_k: int = 60,
+        bm25_weight: float = 1.0,
     ) -> None:
         """Search ``dense.collection`` with the precomputed query vectors."""
         if (mode is None) != (outlets is None):
@@ -134,32 +154,38 @@ class DensePipeline(_Free):
             raise ValueError("date rankings are interleaved: use them with the outlet quota")
         self._dense, self._depth = dense, depth
         self._mode, self._outlets, self._dates = mode, outlets, dates
+        self._lexical, self._rrf_k, self._bm25_weight = lexical, rrf_k, bm25_weight
 
     async def _search(
         self,
-        vector: list[float],
+        query: Query,
         sources: Sequence[str] | None = None,
         days: Sequence[str] | None = None,
     ) -> list[str]:
+        vector = self._dense.query_vectors[query.qid].tolist()
         hits = await self._dense.store.search(
             self._dense.collection, vector, self._depth, sources=sources, days=days
         )
-        return [chunk_id for chunk_id, _ in hits]
+        dense = [chunk_id for chunk_id, _ in hits]
+        if self._lexical is None:
+            return dense
+        lexical = self._lexical.search(query.query, self._depth, sources=sources, days=days)
+        fused = reciprocal_rank_fusion([dense, lexical], self._rrf_k, [1.0, self._bm25_weight])
+        return fused[: self._depth]
 
     async def run(self, query: Query) -> QueryOutput:
         """Return the nearest chunk IDs, best first."""
-        vector = self._dense.query_vectors[query.qid].tolist()
         named = self._outlets.find(query.query) if self._outlets is not None else ()
         days = find_days(query.query) if self._dates else ()
         if not named and not days:
-            return QueryOutput(tuple(await self._search(vector)), None)
+            return QueryOutput(tuple(await self._search(query)), None)
         ranked: Iterable[str]
         if self._mode == "filter":
-            searches = [self._search(vector, named), self._search(vector)]
+            searches = [self._search(query, named), self._search(query)]
             ranked = chain.from_iterable(await asyncio.gather(*searches))
         else:
-            searches = [self._search(vector, named or None, [day]) for day in days]
-            searches += [self._search(vector, [o]) for o in named] + [self._search(vector)]
+            searches = [self._search(query, named or None, [day]) for day in days]
+            searches += [self._search(query, [o]) for o in named] + [self._search(query)]
             rounds = zip_longest(*await asyncio.gather(*searches))
             ranked = (cid for cid in chain.from_iterable(rounds) if cid is not None)
         return QueryOutput(tuple(dict.fromkeys(ranked))[: self._depth], None)
@@ -321,6 +347,31 @@ def excerpts_for(chunks: Sequence[Chunk], articles: Mapping[str, Article]) -> di
     }
 
 
+def chunk_metadata(
+    chunks: Sequence[Chunk], articles: Mapping[str, Article]
+) -> dict[str, dict[str, str]]:
+    """Each chunk's outlet and UTC publication day, the fields searches can be restricted by."""
+    return {
+        c.chunk_id: {
+            "source": articles[c.doc_id].source,
+            "day": articles[c.doc_id].published_at.astimezone(UTC).date().isoformat(),
+        }
+        for c in chunks
+    }
+
+
+def bm25_index(chunks: Sequence[Chunk], articles: Mapping[str, Article], params: BM25) -> BM25Index:
+    """Build a BM25 index over the chunks' text, restrictable by outlet and day."""
+    metadata = chunk_metadata(chunks, articles)
+    return BM25Index(
+        [c.chunk_id for c in chunks],
+        [c.text for c in chunks],
+        [metadata[c.chunk_id] for c in chunks],
+        k1=params.k1,
+        b=params.b,
+    )
+
+
 def _retriever(
     config: RunConfig,
     chunks: Sequence[Chunk],
@@ -333,16 +384,29 @@ def _retriever(
             return OraclePipeline(gold, config.retrieval_depth)
         case RandomRetrieval(seed=seed):
             return RandomPipeline([c.chunk_id for c in chunks], config.retrieval_depth, seed)
-        case DenseRetrieval(outlets=mode, dates=dates):
+        case LexicalRetrieval(bm25=params):
+            if articles is None:
+                raise ValueError(f"{config.name} searches by keyword: pass the articles")
+            return LexicalPipeline(bm25_index(chunks, articles, params), config.retrieval_depth)
+        case DenseRetrieval(outlets=mode, dates=dates, hybrid=hybrid):
             if dense is None:
                 raise ValueError(f"{config.name} retrieves densely: pass the dense inputs")
-            matcher = None
+            if (mode is not None or hybrid is not None) and articles is None:
+                raise ValueError(f"{config.name} uses outlet names or BM25: pass the articles")
+            matcher = lexical = None
             if mode is not None:
-                if articles is None:
-                    raise ValueError(f"{config.name} matches outlet names: pass the articles")
                 matcher = OutletMatcher(a.source for a in articles.values())
+            if hybrid is not None:
+                lexical = bm25_index(chunks, articles, hybrid.bm25)
             return DensePipeline(
-                dense, config.retrieval_depth, mode, matcher, dates=dates is not None
+                dense,
+                config.retrieval_depth,
+                mode,
+                matcher,
+                dates=dates is not None,
+                lexical=lexical,
+                rrf_k=hybrid.rrf_k if hybrid is not None else 60,
+                bm25_weight=hybrid.bm25_weight if hybrid is not None else 1.0,
             )
         case NoRetrieval():
             return None
@@ -361,8 +425,9 @@ def build_pipeline(
     """Instantiate the pipeline a config describes.
 
     Generating pipelines need a gateway and tracer (and ``articles`` when the prompt takes
-    context); dense retrieval needs ``dense`` (and ``articles`` to match outlet names);
-    reranking needs a gateway and ``articles``.
+    context); dense retrieval needs ``dense`` (and ``articles`` to match outlet names or
+    build the BM25 index); BM25 retrieval needs ``articles``; reranking needs a gateway and
+    ``articles``.
     """
     retriever = _retriever(config, chunks, gold, dense, articles)
     if config.rerank is not None and retriever is not None:
