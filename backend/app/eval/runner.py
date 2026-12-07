@@ -91,6 +91,8 @@ def score_row(
     }
     if output is None:
         return row
+    if output.details is not None:
+        row["details"] = dict(output.details)
     if output.chunk_ids is not None:
         row["retrieved"] = list(output.chunk_ids)
         if query.question_type is not QueryType.NULL:

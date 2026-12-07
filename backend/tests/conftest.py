@@ -212,10 +212,11 @@ def hash_embedder() -> HashEmbedder:
 
 
 class FakeOpenRouterAPI:
-    """Stands in for OpenRouter's embeddings and rerank endpoints behind a real ``Gateway``.
+    """Stands in for OpenRouter's chat, embeddings and rerank endpoints behind a ``Gateway``.
 
-    Vectors come from ``HashEmbedder`` at the API embedder's dimension. The reranker scores
-    shorter documents higher (ties by position), so its order is easy to predict. Every
+    Chat always replies with two search queries (one per line). Vectors come from
+    ``HashEmbedder`` at the API embedder's dimension. The reranker scores shorter documents
+    higher (ties by position), so its order is easy to predict. Every
     request body is recorded in ``sent``.
     """
 
@@ -231,6 +232,26 @@ class FakeOpenRouterAPI:
 
         body = json.loads(request.content)
         self.sent.append(body)
+        if request.url.path.endswith("/chat/completions"):
+            reply = "Wired on the first report\nFortune on the second report"
+            return httpx2.Response(
+                200,
+                json={
+                    "id": f"gen-{len(self.sent)}",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": body["model"],
+                    "provider": "Alibaba",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 3e-6},
+                },
+            )
         if request.url.path.endswith("/rerank"):
             results = [
                 {"index": i, "relevance_score": 1.0 / (1 + len(d))}

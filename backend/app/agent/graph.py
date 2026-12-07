@@ -1,0 +1,50 @@
+"""The agent as a LangGraph state graph.
+
+Nodes get their work as injected async functions, so the graph's shape (which node runs
+after which, and what state each adds) is tested without models or a vector store.
+
+Graph: ``decompose`` -> ``retrieve`` -> end.
+"""
+
+from collections.abc import Awaitable, Callable
+from operator import add
+from typing import Annotated, Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+Decompose = Callable[[str], Awaitable[tuple[tuple[str, ...], float]]]
+Retrieve = Callable[[str, tuple[str, ...]], Awaitable[tuple[tuple[str, ...], float]]]
+
+
+class AgentState(TypedDict, total=False):
+    """What the graph knows about one question; ``cost_usd`` sums over nodes."""
+
+    question: str
+    claims: tuple[str, ...]
+    ranking: tuple[str, ...]
+    cost_usd: Annotated[float, add]
+
+
+def build_graph(decompose: Decompose, retrieve: Retrieve) -> CompiledStateGraph:
+    """Compile decompose -> retrieve.
+
+    ``decompose(question)`` returns the search queries and their cost; ``retrieve(question,
+    claims)`` returns the merged chunk ranking and its cost.
+    """
+
+    async def decompose_node(state: AgentState) -> dict[str, Any]:
+        claims, cost = await decompose(state["question"])
+        return {"claims": claims, "cost_usd": cost}
+
+    async def retrieve_node(state: AgentState) -> dict[str, Any]:
+        ranking, cost = await retrieve(state["question"], state["claims"])
+        return {"ranking": ranking, "cost_usd": cost}
+
+    graph = StateGraph(AgentState)
+    graph.add_node("decompose", decompose_node)
+    graph.add_node("retrieve", retrieve_node)
+    graph.add_edge(START, "decompose")
+    graph.add_edge("decompose", "retrieve")
+    graph.add_edge("retrieve", END)
+    return graph.compile()

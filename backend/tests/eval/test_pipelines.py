@@ -1,16 +1,21 @@
 import asyncio
+import json
 from datetime import UTC
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx2
 import numpy as np
 import pytest
+from openai import PermissionDeniedError
 
+from app.agent.decompose import Decomposer
+from app.agent.prompts import DECOMPOSE_V2
 from app.data.chunking import Chunk
 from app.data.multihop import load_dataset
 from app.eval.config import (
     BM25,
+    Agent,
     DenseRetrieval,
     Generation,
     Hybrid,
@@ -21,12 +26,14 @@ from app.eval.config import (
     RunConfig,
 )
 from app.eval.pipelines import (
+    AgentRetriever,
     DenseInputs,
     DensePipeline,
     GeneratingPipeline,
     LexicalPipeline,
     QueryOutput,
     RerankPipeline,
+    StagePendingError,
     UpstreamNotCachedError,
     bm25_index,
     build_pipeline,
@@ -43,6 +50,7 @@ from app.retrieval.index import DenseIndex
 from app.retrieval.lexical import BM25Index
 from app.retrieval.outlets import OutletMatcher
 from app.retrieval.qdrant import QdrantStore, collection_name
+from app.retrieval.remote import GatewayEmbedder
 
 OFF = Tracer(client=None, quota=None, project="test")
 
@@ -306,6 +314,138 @@ def test_bm25_can_index_headed_passages(toy_raw: Path) -> None:
     headed = bm25_index(chunks, articles, BM25(), "outlet-day-title")
     assert plain.search(title, 5) == []
     assert headed.search(title, 5)[0] == chunks[1].chunk_id
+
+
+class _AgentGateway:
+    """Chat replies with two queries per question (or refuses); embeddings are one-hot."""
+
+    def __init__(self) -> None:
+        self.cached: set[str] = set()
+        self.sent: list[tuple[Category, dict[str, Any]]] = []
+
+    def is_cached(self, body: dict[str, Any]) -> bool:
+        return json.dumps(body, sort_keys=True) in self.cached
+
+    async def chat(self, category: Category, body: dict[str, Any]) -> CallResult:
+        self.sent.append((category, body))
+        question = body["messages"][-1]["content"]
+        if "forbidden" in question:
+            request = httpx2.Request("POST", "https://openrouter.test/chat/completions")
+            raise PermissionDeniedError(
+                "Output data may contain inappropriate content",
+                response=httpx2.Response(403, request=request),
+                body=None,
+            )
+        self.cached.add(json.dumps(body, sort_keys=True))
+        reply = "Wired on rates\nFortune on rates"
+        return CallResult({"choices": [{"message": {"content": reply}}]}, 2e-6, False, 1.0)
+
+    async def embed(self, category: Category, body: dict[str, Any]) -> CallResult:
+        self.sent.append((category, body))
+        data = [{"index": i, "embedding": [float(i)]} for i in range(len(body["input"]))]
+        return CallResult({"data": data}, 1e-7, False, 1.0)
+
+
+class _TextRankings:
+    """Stands in for the dense pipeline: a fixed ranking per search text."""
+
+    RANKINGS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "question": ("d-q:000", "d-a:000", "d-q:001"),
+        "Wired on rates": ("d-a:000", "d-w:000"),
+        "Fortune on rates": ("d-f:000",),
+    }
+
+    async def ranking(self, text: str, vector: np.ndarray) -> tuple[str, ...]:
+        key = "question" if text.startswith("Did") else text
+        return self.RANKINGS[key]
+
+
+def _agent(depth: int = 10, include_question: bool = True) -> tuple[AgentRetriever, _AgentGateway]:
+    gateway = _AgentGateway()
+    decomposer = Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4)  # type: ignore[arg-type]
+    agent = AgentRetriever(
+        _TextRankings(),  # type: ignore[arg-type]
+        depth,
+        decomposer,
+        GatewayEmbedder(gateway),  # type: ignore[arg-type]
+        include_question=include_question,
+    )
+    return agent, gateway
+
+
+def test_agent_plans_in_stages_then_merges_rankings_round_robin(toy_raw: Path) -> None:
+    query = (
+        load_dataset(toy_raw)
+        .queries[0]
+        .model_copy(update={"query": "Did Wired and Fortune agree?"})
+    )
+    agent, gateway = _agent()
+
+    async def scenario() -> tuple[list, QueryOutput]:
+        with pytest.raises(StagePendingError) as pending:
+            await agent.planned_calls([query])
+        assert pending.value.stage == "question decomposition"
+        assert [c for c, _ in pending.value.calls] == [Category.GENERATION]
+        await pending.value.send()
+        planned = await agent.planned_calls([query])
+        return planned, await agent.run(query)
+
+    planned, output = asyncio.run(scenario())
+    assert [c for c, _ in planned] == [Category.GENERATION, Category.EMBEDDINGS]
+    embedded = planned[1][1]["input"]
+    assert len(embedded) == 3 and embedded[0].endswith("Did Wired and Fortune agree?")
+    # Round-robin over question, Wired and Fortune rankings, deduplicated.
+    assert output.chunk_ids == ("d-q:000", "d-a:000", "d-f:000", "d-w:000", "d-q:001")
+    assert output.details == {"claims": ["Wired on rates", "Fortune on rates"]}
+    assert output.cost_usd == pytest.approx(2e-6 + 1e-7)
+    assert sum(c is Category.GENERATION for c, _ in gateway.sent) == 1  # decomposed once
+
+
+def test_agent_depth_and_question_free_merge(toy_raw: Path) -> None:
+    query = (
+        load_dataset(toy_raw)
+        .queries[0]
+        .model_copy(update={"query": "Did Wired and Fortune agree?"})
+    )
+    agent, _ = _agent(depth=2, include_question=False)
+    assert asyncio.run(agent.run(query)).chunk_ids == ("d-a:000", "d-f:000")
+
+
+def test_refused_decomposition_falls_back_to_the_question(toy_raw: Path) -> None:
+    query = (
+        load_dataset(toy_raw)
+        .queries[0]
+        .model_copy(update={"query": "Did forbidden things happen?"})
+    )
+    agent, _ = _agent()
+
+    async def scenario() -> tuple[list, QueryOutput]:
+        with pytest.raises(StagePendingError) as pending:
+            await agent.planned_calls([query])
+        await pending.value.send()
+        return await agent.planned_calls([query]), await agent.run(query)
+
+    planned, output = asyncio.run(scenario())
+    assert [c for c, _ in planned] == [Category.EMBEDDINGS]  # the refused call is not re-planned
+    assert output.chunk_ids == _TextRankings.RANKINGS["question"]
+    assert output.details == {
+        "claims": [],
+        "decompose_refused": "Output data may contain inappropriate content",
+    }
+
+
+def test_agent_config_needs_a_gateway_and_dense_retrieval(toy_raw: Path) -> None:
+    config = RunConfig(
+        name="agent",
+        chunkset="chunks-0123456789ab",
+        retrieval=DenseRetrieval(kind="dense", embedder="qwen3-embedding-8b"),
+        agent=Agent(),
+    )
+    dense = DenseInputs(_StubStore(), "c", {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pass a gateway and dense inputs"):
+        build_pipeline(config, [], {}, dense=dense)
+    pipeline = build_pipeline(config, [], {}, dense=dense, gateway=_AgentGateway())  # type: ignore[arg-type]
+    assert isinstance(pipeline, AgentRetriever)
 
 
 def test_chunk_metadata_is_outlet_and_utc_day(toy_raw: Path) -> None:

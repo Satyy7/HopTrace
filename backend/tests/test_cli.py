@@ -607,6 +607,72 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     assert len({p.name for p in (data_dir / "indexes").iterdir()}) == 2
 
 
+def test_agent_eval_preflights_each_stage_before_sending_it(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_qdrant,
+    openrouter_api,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=tmp_path / "no-models",
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    monkeypatch.setattr("app.cli.build_gateway", openrouter_api.gateway)
+    monkeypatch.setattr(
+        "app.cli.QdrantStore",
+        lambda url: QdrantStore(url, transport=httpx2.MockTransport(fake_qdrant)),
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    config = tmp_path / "agent.toml"
+    config.write_text(
+        f'name = "agent"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "dense"\n'
+        'embedder = "qwen3-embedding-8b"\n[agent]\ndecompose_prompt = "decompose-v2"\n',
+        encoding="utf-8",
+    )
+    assert main(["index", str(config)]) == 0
+    capsys.readouterr()
+
+    def chats() -> int:
+        return sum("messages" in body for body in openrouter_api.sent)
+
+    # A dry run estimates the first stage and sends none of it.
+    assert main(["eval", str(config), "--split", "dev", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (question decomposition: generation, upper bound" in out
+    assert "later calls are estimated after this stage" in out and chats() == 0
+
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (embeddings): 4 calls, 0 cached" in out
+    assert "agent on dev: 4 queries, 0 errors" in out and chats() == 4
+    [run_dir] = (tmp_path / "runs" / "eval").iterdir()
+    manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+    assert manifest["agent"]["decompose_prompt"] == "decompose-v2"
+    assert manifest["stages"]["question decomposition"]["generation"]["calls"] == 4
+    row = json.loads((run_dir / "results.jsonl").read_text("utf-8").splitlines()[0])
+    assert row["details"] == {
+        "claims": ["Wired on the first report", "Fortune on the second report"]
+    }
+
+    # Everything is cached now: a second run plans in one go and sends nothing new.
+    sent = len(openrouter_api.sent)
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    assert "question decomposition" not in capsys.readouterr().out
+    assert len(openrouter_api.sent) == sent
+
+
 def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(
     toy_raw: Path,
     word_tokenizer_file: Path,

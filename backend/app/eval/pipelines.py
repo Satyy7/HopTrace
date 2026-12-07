@@ -2,14 +2,18 @@
 
 import asyncio
 import random
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from itertools import chain, zip_longest
 from typing import Any, Literal, Protocol
 
 import numpy as np
+from openai import PermissionDeniedError
 
+from app.agent.decompose import Decomposer
+from app.agent.graph import build_graph
+from app.agent.prompts import get_decompose_prompt
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
 from app.data.multihop import Article, Query
@@ -34,6 +38,7 @@ from app.retrieval.lexical import BM25Index, reciprocal_rank_fusion
 from app.retrieval.outlets import OutletMatcher
 from app.retrieval.passages import Headers, passage_texts, with_header
 from app.retrieval.qdrant import QdrantStore
+from app.retrieval.remote import GatewayEmbedder
 
 _PLAN_CONCURRENCY = 16  # retrievals in flight while planning a paid run
 
@@ -44,17 +49,34 @@ class UpstreamNotCachedError(RuntimeError):
     """A stage's paid calls cannot be planned until an earlier stage's calls are cached."""
 
 
+class StagePendingError(RuntimeError):
+    """Planning needs a stage's results first: pre-flight ``calls``, then await ``send()``.
+
+    Raised by ``planned_calls`` when later paid calls depend on the outputs of earlier ones
+    that are not cached yet; after ``send()`` the pipeline can plan the rest.
+    """
+
+    def __init__(
+        self, stage: str, calls: list[PlannedCall], send: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Describe the pending ``stage``, its paid ``calls`` and how to ``send`` them."""
+        super().__init__(f"{stage}: {len(calls)} calls must be sent before planning the rest")
+        self.stage, self.calls, self.send = stage, calls, send
+
+
 @dataclass(frozen=True)
 class QueryOutput:
     """What a pipeline returns for one query.
 
     ``chunk_ids`` is the ranked retrieval (None if the pipeline does not retrieve);
-    ``answer`` is the short answer (None if it does not generate).
+    ``answer`` is the short answer (None if it does not generate); ``details`` holds
+    intermediate results worth keeping per query (an agent's search queries, say).
     """
 
     chunk_ids: tuple[str, ...] | None
     answer: str | None
     cost_usd: float = 0.0
+    details: Mapping[str, Any] | None = None
 
 
 class Pipeline(Protocol):
@@ -163,40 +185,47 @@ class DensePipeline(_Free):
 
     async def _search(
         self,
-        query: Query,
+        text: str,
+        vector: list[float],
         sources: Sequence[str] | None = None,
         days: Sequence[str] | None = None,
     ) -> list[str]:
-        vector = self._dense.query_vectors[query.qid].tolist()
         hits = await self._dense.store.search(
             self._dense.collection, vector, self._depth, sources=sources, days=days
         )
         dense = [chunk_id for chunk_id, _ in hits]
         if self._lexical is None:
             return dense
-        lexical = self._lexical.search(query.query, self._depth, sources=sources, days=days)
+        lexical = self._lexical.search(text, self._depth, sources=sources, days=days)
         fused = reciprocal_rank_fusion([dense, lexical], self._rrf_k, [1.0, self._bm25_weight])
         return fused[: self._depth]
 
     async def run(self, query: Query) -> QueryOutput:
         """Return the nearest chunk IDs, best first."""
-        ranking = await self._rank(query)
+        return QueryOutput(
+            await self.ranking(query.query, self._dense.query_vectors[query.qid]), None
+        )
+
+    async def ranking(self, text: str, vector: np.ndarray) -> tuple[str, ...]:
+        """Rank chunks for ``text`` embedded as ``vector`` (outlets and days read from text)."""
+        ranking = await self._rank(text, vector.tolist())
         if self._max_per_article is not None:
             ranking = cap_per_article(ranking, self._max_per_article)
-        return QueryOutput(ranking, None)
+        return ranking
 
-    async def _rank(self, query: Query) -> tuple[str, ...]:
-        named = self._outlets.find(query.query) if self._outlets is not None else ()
-        days = find_days(query.query) if self._dates else ()
+    async def _rank(self, text: str, vector: list[float]) -> tuple[str, ...]:
+        named = self._outlets.find(text) if self._outlets is not None else ()
+        days = find_days(text) if self._dates else ()
         if not named and not days:
-            return tuple(await self._search(query))
+            return tuple(await self._search(text, vector))
         ranked: Iterable[str]
         if self._mode == "filter":
-            searches = [self._search(query, named), self._search(query)]
+            searches = [self._search(text, vector, named), self._search(text, vector)]
             ranked = chain.from_iterable(await asyncio.gather(*searches))
         else:
-            searches = [self._search(query, named or None, [day]) for day in days]
-            searches += [self._search(query, [o]) for o in named] + [self._search(query)]
+            searches = [self._search(text, vector, named or None, [day]) for day in days]
+            searches += [self._search(text, vector, [o]) for o in named]
+            searches.append(self._search(text, vector))
             rounds = zip_longest(*await asyncio.gather(*searches))
             ranked = (cid for cid in chain.from_iterable(rounds) if cid is not None)
         return tuple(dict.fromkeys(ranked))[: self._depth]
@@ -264,6 +293,102 @@ class RerankPipeline:
             raise ValueError(f"reranker returned indices {order} for {len(top)} documents")
         reranked = tuple(top[i] for i in order) + candidates[self._depth :]
         return QueryOutput(reranked, None, result.cost_usd)
+
+
+class AgentRetriever:
+    """Decomposes each question into search queries and retrieves for each one.
+
+    Runs the agent graph (decompose -> retrieve). Every query, and the question itself if
+    ``include_question``, is embedded in one request and gets the full dense retrieval;
+    the rankings are interleaved round-robin (question first), deduplicated and cut to the
+    dense pipeline's depth. Planning is staged: the embedding requests depend on the
+    decomposition, so until every decomposition is cached ``planned_calls`` raises
+    ``StagePendingError`` with the decomposition calls.
+
+    A question the provider's content filter refuses to decompose (HTTP 403) is searched
+    as-is; the refusal is kept in the query's ``details``.
+    """
+
+    def __init__(
+        self,
+        dense: DensePipeline,
+        depth: int,
+        decomposer: Decomposer,
+        embedder: GatewayEmbedder,
+        *,
+        include_question: bool = True,
+    ) -> None:
+        """Retrieve with ``dense``; split questions with ``decomposer``; embed with ``embedder``."""
+        self._dense, self._depth = dense, depth
+        self._decomposer, self._embedder = decomposer, embedder
+        self._include_question = include_question
+        self._claims: dict[str, tuple[tuple[str, ...], float]] = {}
+        self._refused: dict[str, str] = {}
+        self._graph = build_graph(self._decompose, self._retrieve)
+
+    async def _decompose(self, question: str) -> tuple[tuple[str, ...], float]:
+        """Memoized per question, so planning and the run share one call."""
+        if question not in self._claims:
+            try:
+                self._claims[question] = await self._decomposer.claims(question)
+            except PermissionDeniedError as error:
+                self._claims[question], self._refused[question] = ((), 0.0), error.message
+        return self._claims[question]
+
+    def _texts(self, question: str, claims: Sequence[str]) -> list[str]:
+        texts = [question] if self._include_question or not claims else []
+        return list(dict.fromkeys([*texts, *claims]))
+
+    async def _retrieve(
+        self, question: str, claims: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], float]:
+        texts = self._texts(question, claims)
+        vectors, cost = await self._embedder.embed_queries_with_cost(texts)
+        rankings = await asyncio.gather(
+            *(self._dense.ranking(t, v) for t, v in zip(texts, vectors, strict=True))
+        )
+        merged = (cid for cid in chain.from_iterable(zip_longest(*rankings)) if cid is not None)
+        return tuple(dict.fromkeys(merged))[: self._depth], cost
+
+    async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
+        """List the decomposition calls and, once those are cached, the embedding calls."""
+        decompositions = [(Category.GENERATION, self._decomposer.body(q.query)) for q in queries]
+        gateway = self._decomposer.gateway
+        done = [
+            q.query in self._claims or gateway.is_cached(b)
+            for q, (_, b) in zip(queries, decompositions, strict=True)
+        ]
+        if not all(done):
+            raise StagePendingError(
+                "question decomposition", decompositions, lambda: self._decompose_all(queries)
+            )
+        await self._decompose_all(queries)
+        embeddings = [
+            (Category.EMBEDDINGS, body)
+            for q in queries
+            for body in self._embedder.query_bodies(self._texts(q.query, self._claims[q.query][0]))
+        ]
+        sent = [
+            c for q, c in zip(queries, decompositions, strict=True) if q.query not in self._refused
+        ]
+        return sent + embeddings
+
+    async def _decompose_all(self, queries: Sequence[Query]) -> None:
+        semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
+
+        async def one(question: str) -> None:
+            async with semaphore:
+                await self._decompose(question)
+
+        await asyncio.gather(*(one(q.query) for q in queries))
+
+    async def run(self, query: Query) -> QueryOutput:
+        """Return the merged ranking; ``details`` holds the search queries."""
+        state = await self._graph.ainvoke({"question": query.query, "cost_usd": 0.0})
+        details: dict[str, Any] = {"claims": list(state["claims"])}
+        if query.query in self._refused:
+            details["decompose_refused"] = self._refused[query.query]
+        return QueryOutput(state["ranking"], None, state["cost_usd"], details)
 
 
 class GeneratingPipeline:
@@ -445,9 +570,26 @@ def build_pipeline(
     Generating pipelines need a gateway and tracer (and ``articles`` when the prompt takes
     context); dense retrieval needs ``dense`` (and ``articles`` to match outlet names or
     build the BM25 index); BM25 retrieval needs ``articles``; reranking needs a gateway and
-    ``articles``.
+    ``articles``; the agent needs a gateway and dense inputs.
     """
     retriever = _retriever(config, chunks, gold, dense, articles)
+    if config.agent is not None:
+        if gateway is None or not isinstance(retriever, DensePipeline):
+            raise ValueError(f"{config.name} runs the agent: pass a gateway and dense inputs")
+        agent = config.agent
+        decomposer = Decomposer(
+            gateway,
+            get_decompose_prompt(agent.decompose_prompt),
+            agent.max_tokens,
+            agent.max_claims,
+        )
+        retriever = AgentRetriever(
+            retriever,
+            config.retrieval_depth,
+            decomposer,
+            GatewayEmbedder(gateway),
+            include_question=agent.include_question,
+        )
     if config.rerank is not None and retriever is not None:
         if gateway is None or articles is None:
             raise ValueError(f"{config.name} reranks: pass a gateway and the articles")

@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from app.config import REPO_ROOT
 from app.eval.config import (
     BM25,
+    Agent,
     DenseRetrieval,
     Generation,
     Hybrid,
@@ -178,3 +179,26 @@ def test_headers_and_article_cap_are_optional_retrieval_fields() -> None:
         DenseRetrieval(kind="dense", max_per_article=0)
     with pytest.raises(ValidationError):
         DenseRetrieval(kind="dense", headers="title-only")
+
+
+def test_agent_section_needs_the_api_embedder_and_no_reranker() -> None:
+    base = {"name": "x", "chunkset": "chunks-0123456789ab"}
+    qwen3 = DenseRetrieval(kind="dense", embedder="qwen3-embedding-8b")
+    config = RunConfig(**base, retrieval=qwen3, agent=Agent())
+    assert config.canonical()["agent"] == {
+        "decompose_prompt": "decompose-v1",
+        "max_claims": 4,
+        "max_tokens": 160,
+        "include_question": True,
+    }
+    with pytest.raises(ValidationError, match="embedder = 'qwen3-embedding-8b'"):
+        RunConfig(**base, retrieval=DenseRetrieval(kind="dense"), agent=Agent())
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        RunConfig(
+            **base,
+            retrieval=qwen3,
+            agent=Agent(),
+            rerank=Rerank(model="cohere/rerank-5-fast", depth=20),
+        )
+    with pytest.raises(ValidationError, match="unknown prompt"):
+        Agent(decompose_prompt="rag-v1")

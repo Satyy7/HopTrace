@@ -44,17 +44,22 @@ class GatewayEmbedder:
         """Request bodies ``embed_queries`` will send, for the pre-flight estimate."""
         return self._bodies([format_query(EMBEDDER.model, q) for q in queries])
 
-    async def _embed(self, bodies: list[dict[str, Any]]) -> np.ndarray:
+    async def _embed(self, bodies: list[dict[str, Any]]) -> tuple[np.ndarray, float]:
         results = await asyncio.gather(
             *(self._gateway.embed(Category.EMBEDDINGS, body) for body in bodies)
         )
         vectors = [v for result in results for v in result.vectors]
-        return np.asarray(vectors, dtype=np.float32).reshape(len(vectors), -1)
+        array = np.asarray(vectors, dtype=np.float32).reshape(len(vectors), -1)
+        return array, sum(result.cost_usd for result in results)
 
     async def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
         """Embed passages as-is; returns an ``(n, dim)`` float32 array in input order."""
-        return await self._embed(self.document_bodies(texts))
+        return (await self._embed(self.document_bodies(texts)))[0]
 
     async def embed_queries(self, queries: Sequence[str]) -> np.ndarray:
         """Embed queries with the retrieval instruction; ``(n, dim)`` in input order."""
+        return (await self._embed(self.query_bodies(queries)))[0]
+
+    async def embed_queries_with_cost(self, queries: Sequence[str]) -> tuple[np.ndarray, float]:
+        """Like ``embed_queries``, plus what the requests cost (cache hits cost $0)."""
         return await self._embed(self.query_bodies(queries))

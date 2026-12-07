@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.agent.prompts import DECOMPOSE_PROMPTS
 from app.generation.prompts import PROMPTS, get_prompt
 from app.retrieval.passages import Headers
 
@@ -129,6 +130,30 @@ class Rerank(_Strict):
     depth: int = Field(default=30, ge=2, le=100)
 
 
+class Agent(_Strict):
+    """Search once per report the question refers to, then merge the rankings.
+
+    The generator model splits the question into at most ``max_claims`` search queries
+    (``decompose_prompt``, reasoning off, ``max_tokens`` output). Each query, and the
+    question itself if ``include_question``, gets the full dense retrieval (quotas, hybrid
+    and all); the rankings are interleaved round-robin, question first.
+    """
+
+    decompose_prompt: str = "decompose-v1"
+    max_claims: int = Field(default=4, ge=1, le=6)
+    max_tokens: int = Field(default=160, ge=16, le=512)
+    include_question: bool = True
+
+    @field_validator("decompose_prompt")
+    @classmethod
+    def _known_prompt(cls, name: str) -> str:
+        if name not in DECOMPOSE_PROMPTS:
+            raise ValueError(
+                f"unknown prompt {name!r}; choose one of {', '.join(DECOMPOSE_PROMPTS)}"
+            )
+        return name
+
+
 class RunConfig(_Strict):
     """Everything that determines a run's outputs (besides code version and data hashes)."""
 
@@ -138,11 +163,24 @@ class RunConfig(_Strict):
     retrieval_depth: int = Field(default=50, ge=1, le=200)
     retrieval: Retrieval
     rerank: Rerank | None = None
+    agent: Agent | None = None
     generation: Generation | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> "RunConfig":
         retrieves = not isinstance(self.retrieval, NoRetrieval)
+        if self.agent is not None:
+            retrieval = self.retrieval
+            if (
+                not isinstance(retrieval, DenseRetrieval)
+                or retrieval.embedder != "qwen3-embedding-8b"
+            ):
+                raise ValueError(
+                    "[agent] embeds its search queries through the API: use dense "
+                    "retrieval with embedder = 'qwen3-embedding-8b'"
+                )
+            if self.rerank is not None:
+                raise ValueError("[agent] and [rerank] cannot be combined")
         if self.rerank is not None:
             if not retrieves:
                 raise ValueError("[rerank] needs retrieval to rerank")

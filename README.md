@@ -26,6 +26,7 @@ uv run hoptrace index configs/dense-bge.toml          # embed chunks on CPU -> Q
 uv run hoptrace index configs/dense-qwen3.toml --dry-run # API embedder: pre-flight estimate first
 uv run hoptrace eval configs/random.toml --split dev   # -> runs/eval/<run_id>/
 uv run hoptrace eval configs/closed-book.toml --dry-run # paid configs: pre-flight estimate only
+uv run hoptrace eval configs/agent-decompose-hybrid.toml --dry-run # staged: estimates the first uncached stage
 uv run hoptrace compare <run_a> <run_b>                # paired diffs, bootstrap CIs, McNemar
 uv run hoptrace report --split dev                     # markdown table of every dev run
 uv run hoptrace failures <run_id>                      # primary failure cause per query

@@ -18,6 +18,7 @@ from typing import Any, Literal
 import httpx2
 import truststore
 
+from app.agent.prompts import get_decompose_prompt
 from app.artifacts import write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
@@ -48,11 +49,12 @@ from app.eval.compare import (
     find_run,
     format_p_value,
 )
-from app.eval.config import DenseRetrieval, Generation, RunConfig, load_config
+from app.eval.config import Agent, DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
 from app.eval.holm import holm_table, load_family
 from app.eval.pipelines import (
     DenseInputs,
+    StagePendingError,
     UpstreamNotCachedError,
     build_pipeline,
     chunk_metadata,
@@ -67,7 +69,12 @@ from app.eval.runner import (
 )
 from app.eval.store import METRICS, RunStore
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError, Category
-from app.gateway.client import OutOfCreditsError, RunApprovalRequiredError, build_gateway
+from app.gateway.client import (
+    Gateway,
+    OutOfCreditsError,
+    RunApprovalRequiredError,
+    build_gateway,
+)
 from app.gateway.ledger import Ledger
 from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, RERANKERS
 from app.gateway.pricing import PreflightReport, fetch_snapshot
@@ -408,6 +415,39 @@ def _preflight_dict(report: PreflightReport) -> dict[str, Any]:
     }
 
 
+def _preflight_calls(
+    gateway: Gateway,
+    calls: Sequence[tuple[Category, dict[str, Any]]],
+    approved_usd: float | None,
+    stage: str = "",
+) -> dict[Category, PreflightReport]:
+    """Pre-flight ``calls`` as one run (approval on the total) and print each category."""
+    planned: dict[Category, list[dict[str, Any]]] = defaultdict(list)
+    for category, body in calls:
+        planned[category].append(body)
+    reports = gateway.preflight_run(planned, approved_usd=approved_usd)
+    for category, report in reports.items():
+        label = f"{stage}: {category}" if stage else str(category)
+        if category is Category.GENERATION:
+            label += ", upper bound: full max_tokens output"
+        _print_preflight(label, report)
+    return reports
+
+
+def _agent_manifest(agent: Agent) -> dict[str, Any]:
+    prompt = get_decompose_prompt(agent.decompose_prompt)
+    return {
+        "decompose_prompt": prompt.name,
+        "decompose_prompt_sha256": prompt.sha256(),
+        "model": GENERATOR.model,
+        "provider": GENERATOR.provider,
+        "reasoning": dict(GENERATOR.reasoning or {}),
+        "max_claims": agent.max_claims,
+        "max_tokens": agent.max_tokens,
+        "include_question": agent.include_question,
+    }
+
+
 def _metadata(
     index: DenseIndex, chunks: Sequence[Chunk], articles: Mapping[str, Article]
 ) -> list[dict[str, str]]:
@@ -451,7 +491,7 @@ async def _run_eval(
     generation = config.generation
     retrieval = config.retrieval
     api_embedder = isinstance(retrieval, DenseRetrieval) and retrieval.embedder == QWEN3_NAME
-    paid_stages = generation is not None or config.rerank is not None
+    paid_stages = any(x is not None for x in (generation, config.rerank, config.agent))
     if not paid_stages and not api_embedder and args.dry_run:
         print("pre-flight: no paid calls")
         return None
@@ -491,16 +531,28 @@ async def _run_eval(
             dense=dense,
             articles=inputs.articles,
         )
+        run: tuple[str, Path] | None = None
         if gateway is not None and paid_stages:
-            planned: dict[Category, list[dict[str, Any]]] = defaultdict(list)
-            for category, body in await pipeline.planned_calls(inputs.queries):
-                planned[category].append(body)
-            reports = gateway.preflight_run(planned, approved_usd=args.approve_usd)
-            for category, report in reports.items():
-                label = str(category)
-                if category is Category.GENERATION:
-                    label += ", upper bound: full max_tokens output"
-                _print_preflight(label, report)
+            while True:
+                try:
+                    calls = await pipeline.planned_calls(inputs.queries)
+                except StagePendingError as pending:
+                    report = _preflight_calls(
+                        gateway, pending.calls, args.approve_usd, pending.stage
+                    )
+                    extra.setdefault("stages", {})[pending.stage] = {
+                        str(c): _preflight_dict(r) for c, r in report.items()
+                    }
+                    if args.dry_run:
+                        print("dry run: nothing sent (later calls are estimated after this stage)")
+                        return None
+                    if run is None:
+                        run = start_run(settings.runs_dir, config)
+                        gateway.bind_run(run[0])
+                    await pending.send()
+                    continue
+                break
+            reports = _preflight_calls(gateway, calls, args.approve_usd)
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None
@@ -512,11 +564,15 @@ async def _run_eval(
                     "depth": config.rerank.depth,
                     "preflight": _preflight_dict(reports[Category.RERANK]),
                 }
+            if config.agent is not None:
+                extra["agent"] = _agent_manifest(config.agent)
             if generation is not None:
                 extra |= _generation_manifest(generation, reports[Category.GENERATION])
-        run_id, run_dir = start_run(settings.runs_dir, config)
-        if gateway is not None:
-            gateway.bind_run(run_id)
+        if run is None:
+            run = start_run(settings.runs_dir, config)
+            if gateway is not None:
+                gateway.bind_run(run[0])
+        run_id, run_dir = run
         metrics = await run_eval(
             config, Path(args.config), inputs, pipeline, run_dir, settings.concurrency, extra
         )
