@@ -136,13 +136,22 @@ class Agent(_Strict):
     The generator model splits the question into at most ``max_claims`` search queries
     (``decompose_prompt``, reasoning off, ``max_tokens`` output). Each query, and the
     question itself if ``include_question``, gets the full dense retrieval (quotas, hybrid
-    and all); the rankings are interleaved round-robin, question first.
+    and all); the rankings are interleaved round-robin, question first. With
+    ``question_lead``, the question's own top chunks keep the first slots and the
+    interleaving fills the rest.
     """
 
     decompose_prompt: str = "decompose-v1"
     max_claims: int = Field(default=4, ge=1, le=6)
     max_tokens: int = Field(default=160, ge=16, le=512)
     include_question: bool = True
+    question_lead: int | None = Field(default=None, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _lead_needs_question(self) -> "Agent":
+        if self.question_lead is not None and not self.include_question:
+            raise ValueError("question_lead needs include_question = true")
+        return self
 
     @field_validator("decompose_prompt")
     @classmethod

@@ -445,6 +445,7 @@ def _agent_manifest(agent: Agent) -> dict[str, Any]:
         "max_claims": agent.max_claims,
         "max_tokens": agent.max_tokens,
         "include_question": agent.include_question,
+        "question_lead": agent.question_lead,
     }
 
 

@@ -361,7 +361,9 @@ class _TextRankings:
         return self.RANKINGS[key]
 
 
-def _agent(depth: int = 10, include_question: bool = True) -> tuple[AgentPipeline, _AgentGateway]:
+def _agent(
+    depth: int = 10, include_question: bool = True, question_lead: int = 0
+) -> tuple[AgentPipeline, _AgentGateway]:
     gateway = _AgentGateway()
     decomposer = Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4)  # type: ignore[arg-type]
     agent = AgentPipeline(
@@ -370,6 +372,7 @@ def _agent(depth: int = 10, include_question: bool = True) -> tuple[AgentPipelin
         decomposer,
         GatewayEmbedder(gateway),  # type: ignore[arg-type]
         include_question=include_question,
+        question_lead=question_lead,
     )
     return agent, gateway
 
@@ -410,6 +413,22 @@ def test_agent_depth_and_question_free_merge(toy_raw: Path) -> None:
     )
     agent, _ = _agent(depth=2, include_question=False)
     assert asyncio.run(agent.run(query)).chunk_ids == ("d-a:000", "d-f:000")
+
+
+def test_question_lead_keeps_the_question_top_chunks_first(toy_raw: Path) -> None:
+    query = (
+        load_dataset(toy_raw)
+        .queries[0]
+        .model_copy(update={"query": "Did Wired and Fortune agree?"})
+    )
+    agent, _ = _agent(question_lead=3)
+    assert asyncio.run(agent.run(query)).chunk_ids == (
+        "d-q:000",
+        "d-a:000",
+        "d-q:001",
+        "d-f:000",
+        "d-w:000",
+    )
 
 
 def test_refused_decomposition_falls_back_to_the_question(toy_raw: Path) -> None:

@@ -191,6 +191,10 @@ def test_agent_section_needs_the_api_embedder_and_no_reranker() -> None:
         "max_tokens": 160,
         "include_question": True,
     }
+    led = RunConfig(**base, retrieval=qwen3, agent=Agent(question_lead=6))
+    assert led.canonical()["agent"]["question_lead"] == 6
+    with pytest.raises(ValidationError, match="question_lead needs include_question"):
+        Agent(question_lead=6, include_question=False)
     with pytest.raises(ValidationError, match="embedder = 'qwen3-embedding-8b'"):
         RunConfig(**base, retrieval=DenseRetrieval(kind="dense"), agent=Agent())
     with pytest.raises(ValidationError, match="cannot be combined"):

@@ -327,7 +327,8 @@ class AgentPipeline:
     Runs the agent graph (decompose -> retrieve, then -> answer when an ``answerer`` is
     given). Every search query, and the question itself if ``include_question``, is
     embedded in one request and gets the full dense retrieval; the rankings are interleaved
-    round-robin (question first), deduplicated and cut to ``depth``.
+    round-robin (question first), deduplicated and cut to ``depth``. The question's top
+    ``question_lead`` chunks, if set, come before the interleaving.
 
     Planning is staged, because later calls depend on earlier results: until every
     decomposition is cached, ``planned_calls`` raises ``StagePendingError`` with those
@@ -347,6 +348,7 @@ class AgentPipeline:
         embedder: GatewayEmbedder,
         *,
         include_question: bool = True,
+        question_lead: int = 0,
         answerer: Answerer | None = None,
         tracer: Tracer | None = None,
         name: str = "agent",
@@ -358,6 +360,7 @@ class AgentPipeline:
         self._dense, self._depth = dense, depth
         self._decomposer, self._embedder = decomposer, embedder
         self._include_question, self._answerer = include_question, answerer
+        self._question_lead = question_lead
         self._tracer, self._name = tracer, name
         self._claims: dict[str, tuple[tuple[str, ...], float]] = {}
         self._refused: dict[str, str] = {}
@@ -386,8 +389,9 @@ class AgentPipeline:
             rankings = await asyncio.gather(
                 *(self._dense.ranking(t, v) for t, v in zip(texts, vectors, strict=True))
             )
-            rounds = chain.from_iterable(zip_longest(*rankings))
-            merged = dict.fromkeys(cid for cid in rounds if cid is not None)
+            lead = rankings[0][: self._question_lead] if texts[0] == question else ()
+            rounds = (cid for cid in chain.from_iterable(zip_longest(*rankings)) if cid)
+            merged = dict.fromkeys(chain(lead, rounds))
             self._rankings[question] = (tuple(merged)[: self._depth], cost)
         return self._rankings[question]
 
@@ -650,6 +654,7 @@ def _agent_pipeline(
         decomposer,
         GatewayEmbedder(gateway),
         include_question=agent.include_question,
+        question_lead=agent.question_lead or 0,
         answerer=answerer,
         tracer=tracer,
         name=config.name,
