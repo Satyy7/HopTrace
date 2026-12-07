@@ -4,7 +4,7 @@ Like the answer prompts, a name always means the same text: runs record the name
 SHA-256, and a test pins every hash. To change wording, add a new version.
 """
 
-from app.generation.prompts import Prompt
+from app.generation.prompts import RAG_V1, Prompt
 
 DECOMPOSE_V1 = Prompt(
     name="decompose-v1",
@@ -38,11 +38,38 @@ DECOMPOSE_V2 = Prompt(
     user=DECOMPOSE_V1.user,
 )
 
+CHECK_V1 = Prompt(
+    name="check-v1",
+    system=(
+        "You check whether retrieved news excerpts cover a question. You get the question, "
+        "numbered search queries (one for each report the question refers to) and numbered "
+        "excerpts, each with its source, publication time and article title.\n"
+        "For each search query, look for excerpts from that report: the same outlet, the "
+        "same date if the query gives one, and the facts the question needs from it.\n"
+        "Reply with one line per search query, in order, and nothing else:\n"
+        "<query number>: FOUND <numbers of the excerpts with those facts>\n"
+        "<query number>: MISSING <a new search query for that report: outlet, date if "
+        "known, and the facts needed>"
+    ),
+    user="Question: {question}\n\nSearch queries:\n{queries}\n\nExcerpts:\n{context}\n\nCheck:",
+    context_header=RAG_V1.context_header,
+)
+
 DECOMPOSE_PROMPTS: dict[str, Prompt] = {p.name: p for p in (DECOMPOSE_V1, DECOMPOSE_V2)}
+CHECK_PROMPTS: dict[str, Prompt] = {p.name: p for p in (CHECK_V1,)}
+
+
+def _get(prompts: dict[str, Prompt], name: str) -> Prompt:
+    if name not in prompts:
+        raise KeyError(f"unknown prompt {name!r}; choose one of {', '.join(prompts)}")
+    return prompts[name]
 
 
 def get_decompose_prompt(name: str) -> Prompt:
     """Return the decomposition prompt called ``name``."""
-    if name not in DECOMPOSE_PROMPTS:
-        raise KeyError(f"unknown prompt {name!r}; choose one of {', '.join(DECOMPOSE_PROMPTS)}")
-    return DECOMPOSE_PROMPTS[name]
+    return _get(DECOMPOSE_PROMPTS, name)
+
+
+def get_check_prompt(name: str) -> Prompt:
+    """Return the evidence-check prompt called ``name``."""
+    return _get(CHECK_PROMPTS, name)

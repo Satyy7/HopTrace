@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.agent.prompts import DECOMPOSE_PROMPTS
+from app.agent.prompts import CHECK_PROMPTS, DECOMPOSE_PROMPTS
 from app.generation.prompts import PROMPTS, get_prompt
 from app.retrieval.passages import Headers
 
@@ -130,6 +130,29 @@ class Rerank(_Strict):
     depth: int = Field(default=30, ge=2, le=100)
 
 
+class Correction(_Strict):
+    """Check the evidence before answering, and search again for reports it lacks.
+
+    The generator model (``check_prompt``, reasoning off, ``max_tokens`` output) reads the
+    question, its search queries and the excerpts the answer prompt would get, and names a
+    new search query for each report it cannot find. Each such query adds up to
+    ``per_query`` new chunks, which replace the lowest-ranked excerpts the check did not
+    cite. At most ``max_rounds`` searches; the last one is not checked again.
+    """
+
+    check_prompt: str = "check-v1"
+    max_rounds: int = Field(default=2, ge=1, le=3)
+    per_query: int = Field(default=2, ge=1, le=5)
+    max_tokens: int = Field(default=96, ge=16, le=512)
+
+    @field_validator("check_prompt")
+    @classmethod
+    def _known_prompt(cls, name: str) -> str:
+        if name not in CHECK_PROMPTS:
+            raise ValueError(f"unknown prompt {name!r}; choose one of {', '.join(CHECK_PROMPTS)}")
+        return name
+
+
 class Agent(_Strict):
     """Search once per report the question refers to, then merge the rankings.
 
@@ -146,6 +169,7 @@ class Agent(_Strict):
     max_tokens: int = Field(default=160, ge=16, le=512)
     include_question: bool = True
     question_lead: int | None = Field(default=None, ge=1, le=50)
+    correction: Correction | None = None
 
     @model_validator(mode="after")
     def _lead_needs_question(self) -> "Agent":
@@ -190,6 +214,11 @@ class RunConfig(_Strict):
                 )
             if self.rerank is not None:
                 raise ValueError("[agent] and [rerank] cannot be combined")
+            if self.agent.correction is not None and self.generation is None:
+                raise ValueError(
+                    "[agent.correction] checks the excerpts the answer prompt gets: "
+                    "add a [generation] section"
+                )
         if self.rerank is not None:
             if not retrieves:
                 raise ValueError("[rerank] needs retrieval to rerank")

@@ -41,8 +41,13 @@ class Decomposer:
 
     @property
     def gateway(self) -> Gateway:
-        """The gateway the decomposer sends through (for cache checks)."""
+        """The gateway the decomposer sends through."""
         return self._gateway
+
+    @property
+    def prompt(self) -> Prompt:
+        """The decomposition prompt."""
+        return self._prompt
 
     def body(self, question: str) -> dict[str, Any]:
         """Build the request body for ``question`` (pre-flight estimate and cache key)."""

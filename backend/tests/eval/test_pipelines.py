@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -7,12 +8,13 @@ from typing import Any, ClassVar
 import httpx2
 import numpy as np
 import pytest
-from openai import PermissionDeniedError
+from openai import AsyncOpenAI
 
+from app.agent.check import Checker
 from app.agent.decompose import Decomposer
-from app.agent.prompts import DECOMPOSE_V2
+from app.agent.prompts import CHECK_V1, DECOMPOSE_V2
 from app.data.chunking import Chunk
-from app.data.multihop import load_dataset
+from app.data.multihop import Query, load_dataset
 from app.eval.config import (
     BM25,
     Agent,
@@ -42,9 +44,12 @@ from app.eval.pipelines import (
     excerpts_for,
     rerank_document,
 )
-from app.gateway.budget import Category
-from app.gateway.client import CallResult
-from app.gateway.models import GENERATOR
+from app.gateway.budget import BudgetGuard, Category
+from app.gateway.cache import ResponseCache
+from app.gateway.client import CallResult, Gateway
+from app.gateway.ledger import Ledger
+from app.gateway.models import EMBEDDER, GENERATOR
+from app.gateway.pricing import Price, PriceSnapshot
 from app.gateway.tracing import Tracer
 from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1, Excerpt
 from app.retrieval.index import DenseIndex
@@ -317,34 +322,75 @@ def test_bm25_can_index_headed_passages(toy_raw: Path) -> None:
     assert headed.search(title, 5)[0] == chunks[1].chunk_id
 
 
-class _AgentGateway:
-    """Chat replies with two queries per question (or refuses); embeddings are one-hot."""
+class _AgentAPI:
+    """OpenRouter stand-in behind a real ``Gateway`` (cache, ledger, planning mode).
 
-    def __init__(self) -> None:
-        self.cached: set[str] = set()
-        self.sent: list[tuple[Category, dict[str, Any]]] = []
+    Decomposition replies with two queries (or refuses, for "forbidden" questions); the
+    evidence check replies with ``checks`` in order (then "all found"); answers are "Yes".
+    Embeddings are one-dimensional. Each chat call costs 2e-6, each embedding call 1e-7.
+    """
 
-    def is_cached(self, body: dict[str, Any]) -> bool:
-        return json.dumps(body, sort_keys=True) in self.cached
+    def __init__(self, tmp_path: Path, checks: Sequence[str] = ()) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.checks = list(checks)
+        self._tmp = tmp_path
 
-    async def chat(self, category: Category, body: dict[str, Any]) -> CallResult:
-        self.sent.append((category, body))
-        question = body["messages"][-1]["content"]
-        if "forbidden" in question:
-            request = httpx2.Request("POST", "https://openrouter.test/chat/completions")
-            raise PermissionDeniedError(
-                "Output data may contain inappropriate content",
-                response=httpx2.Response(403, request=request),
-                body=None,
-            )
-        self.cached.add(json.dumps(body, sort_keys=True))
-        reply = "Wired on rates\nFortune on rates"
-        return CallResult({"choices": [{"message": {"content": reply}}]}, 2e-6, False, 1.0)
+    def _chat(self, body: dict[str, Any]) -> httpx2.Response:
+        system, user = (m["content"] for m in body["messages"])
+        if system == DECOMPOSE_V2.system:
+            if "forbidden" in user:
+                error = {"error": {"message": "Output data may contain inappropriate content"}}
+                return httpx2.Response(403, json=error)
+            reply = "Wired on rates\nFortune on rates"
+        elif system == CHECK_V1.system:
+            reply = self.checks.pop(0) if self.checks else "1: FOUND 1\n2: FOUND 2"
+        else:
+            reply = "Yes"
+        choice = {"index": 0, "message": {"role": "assistant", "content": reply}}
+        usage = {"prompt_tokens": 10, "completion_tokens": 2, "cost": 2e-6}
+        payload = {"id": "g", "object": "chat.completion", "created": 1, "model": body["model"]}
+        return httpx2.Response(
+            200, json=payload | {"provider": "Alibaba", "choices": [choice], "usage": usage}
+        )
 
-    async def embed(self, category: Category, body: dict[str, Any]) -> CallResult:
-        self.sent.append((category, body))
-        data = [{"index": i, "embedding": [float(i)]} for i in range(len(body["input"]))]
-        return CallResult({"data": data}, 1e-7, False, 1.0)
+    def _reply(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        self.sent.append(body)
+        if request.url.path.endswith("/chat/completions"):
+            return self._chat(body)
+        data = [
+            {"object": "embedding", "index": i, "embedding": [1.0]}
+            for i in range(len(body["input"]))
+        ]
+        usage = {"prompt_tokens": 1, "total_tokens": 1, "cost": 1e-7}
+        payload = {"object": "list", "data": data, "model": body["model"], "provider": "Nebius"}
+        return httpx2.Response(200, json=payload | {"usage": usage})
+
+    def gateway(self) -> Gateway:
+        client = AsyncOpenAI(
+            api_key="test",
+            base_url="https://openrouter.test/api/v1",
+            max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._reply)),
+        )
+        prices = PriceSnapshot(
+            "t",
+            {
+                GENERATOR.model: Price(3e-8, 1.3e-7, 0.0, "alibaba"),
+                EMBEDDER.model: Price(1e-8, 0.0, 0.0, "nebius"),
+            },
+        )
+        return Gateway(
+            client=client,
+            cache=ResponseCache(self._tmp / "agent-cache.sqlite"),
+            ledger=Ledger(self._tmp / "agent-ledger.sqlite"),
+            guard=BudgetGuard(),
+            prices=prices,
+        )
+
+    def chats(self, system: str) -> int:
+        """How many chat requests with ``system`` were sent."""
+        return sum(b.get("messages", [{}])[0].get("content") == system for b in self.sent)
 
 
 class _TextRankings:
@@ -354,6 +400,7 @@ class _TextRankings:
         "question": ("d-q:000", "d-a:000", "d-q:001"),
         "Wired on rates": ("d-a:000", "d-w:000"),
         "Fortune on rates": ("d-f:000",),
+        "Fortune rates report October": ("d-f:001", "d-f:000"),
     }
 
     async def ranking(self, text: str, vector: np.ndarray) -> tuple[str, ...]:
@@ -361,137 +408,163 @@ class _TextRankings:
         return self.RANKINGS[key]
 
 
-def _agent(
-    depth: int = 10, include_question: bool = True, question_lead: int = 0
-) -> tuple[AgentPipeline, _AgentGateway]:
-    gateway = _AgentGateway()
-    decomposer = Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4)  # type: ignore[arg-type]
-    agent = AgentPipeline(
+_EXCERPTS = {
+    cid: Excerpt("Wired", datetime(2023, 10, 1, tzinfo=UTC), "Rates", f"Chunk {cid}.")
+    for ranking in _TextRankings.RANKINGS.values()
+    for cid in ranking
+}
+
+
+def _query(toy_raw: Path, text: str = "Did Wired and Fortune agree?") -> Query:
+    return load_dataset(toy_raw).queries[0].model_copy(update={"query": text})
+
+
+def _agent(gateway: Gateway, depth: int = 10, **options: Any) -> AgentPipeline:
+    return AgentPipeline(
         _TextRankings(),  # type: ignore[arg-type]
         depth,
-        decomposer,
-        GatewayEmbedder(gateway),  # type: ignore[arg-type]
-        include_question=include_question,
-        question_lead=question_lead,
+        Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4),
+        GatewayEmbedder(gateway),
+        **options,
     )
-    return agent, gateway
 
 
-def test_agent_plans_in_stages_then_merges_rankings_round_robin(toy_raw: Path) -> None:
-    query = (
-        load_dataset(toy_raw)
-        .queries[0]
-        .model_copy(update={"query": "Did Wired and Fortune agree?"})
-    )
-    agent, gateway = _agent()
+async def _plan(agent: AgentPipeline, queries: list[Query]) -> tuple[list[str], list]:
+    """Send every stage the way the CLI does; return the stage names and the final plan."""
+    stages = []
+    while True:
+        try:
+            return stages, await agent.planned_calls(queries)
+        except StagePendingError as pending:
+            stages.append(pending.stage)
+            await pending.send()
 
-    async def scenario() -> tuple[list, QueryOutput]:
-        with pytest.raises(StagePendingError) as pending:
-            await agent.planned_calls([query])
-        assert pending.value.stage == "question decomposition"
-        assert [c for c, _ in pending.value.calls] == [Category.GENERATION]
-        await pending.value.send()
-        planned = await agent.planned_calls([query])
-        return planned, await agent.run(query)
 
-    planned, output = asyncio.run(scenario())
+def test_agent_plans_in_stages_then_merges_rankings_round_robin(
+    toy_raw: Path, tmp_path: Path
+) -> None:
+    query, api = _query(toy_raw), _AgentAPI(tmp_path)
+
+    async def scenario() -> tuple[list[str], list, QueryOutput]:
+        async with api.gateway() as gateway:
+            agent = _agent(gateway)
+            stages, planned = await _plan(agent, [query])
+            return stages, planned, await agent.run(query)
+
+    stages, planned, output = asyncio.run(scenario())
+    assert stages == [
+        "agent stage 1 (question decomposition)",
+        "agent stage 2 (search-query embeddings)",
+    ]
     assert [c for c, _ in planned] == [Category.GENERATION, Category.EMBEDDINGS]
     embedded = planned[1][1]["input"]
     assert len(embedded) == 3 and embedded[0].endswith("Did Wired and Fortune agree?")
     # Round-robin over question, Wired and Fortune rankings, deduplicated.
     assert output.chunk_ids == ("d-q:000", "d-a:000", "d-f:000", "d-w:000", "d-q:001")
     assert output.details == {"claims": ["Wired on rates", "Fortune on rates"]}
-    assert output.cost_usd == pytest.approx(2e-6 + 1e-7)
-    assert sum(c is Category.GENERATION for c, _ in gateway.sent) == 1  # decomposed once
+    assert output.cost_usd == pytest.approx(2e-6 + 1e-7)  # paid while planning, counted once
+    assert api.chats(DECOMPOSE_V2.system) == 1
 
 
-def test_agent_depth_and_question_free_merge(toy_raw: Path) -> None:
-    query = (
-        load_dataset(toy_raw)
-        .queries[0]
-        .model_copy(update={"query": "Did Wired and Fortune agree?"})
-    )
-    agent, _ = _agent(depth=2, include_question=False)
-    assert asyncio.run(agent.run(query)).chunk_ids == ("d-a:000", "d-f:000")
+def test_agent_runs_live_without_planning(toy_raw: Path, tmp_path: Path) -> None:
+    query = _query(toy_raw)
+
+    async def scenario() -> tuple[QueryOutput, QueryOutput]:
+        async with _AgentAPI(tmp_path).gateway() as gateway:
+            question_free = _agent(gateway, depth=2, include_question=False)
+            led = _agent(gateway, question_lead=3)
+            return await question_free.run(query), await led.run(query)
+
+    question_free, led = asyncio.run(scenario())
+    assert question_free.chunk_ids == ("d-a:000", "d-f:000")
+    assert question_free.cost_usd == pytest.approx(2e-6 + 1e-7)
+    # The question's top 3 first, then the round-robin.
+    assert led.chunk_ids == ("d-q:000", "d-a:000", "d-q:001", "d-f:000", "d-w:000")
 
 
-def test_question_lead_keeps_the_question_top_chunks_first(toy_raw: Path) -> None:
-    query = (
-        load_dataset(toy_raw)
-        .queries[0]
-        .model_copy(update={"query": "Did Wired and Fortune agree?"})
-    )
-    agent, _ = _agent(question_lead=3)
-    assert asyncio.run(agent.run(query)).chunk_ids == (
-        "d-q:000",
-        "d-a:000",
-        "d-q:001",
-        "d-f:000",
-        "d-w:000",
-    )
-
-
-def test_refused_decomposition_falls_back_to_the_question(toy_raw: Path) -> None:
-    query = (
-        load_dataset(toy_raw)
-        .queries[0]
-        .model_copy(update={"query": "Did forbidden things happen?"})
-    )
-    agent, _ = _agent()
-
-    async def scenario() -> tuple[list, QueryOutput]:
-        with pytest.raises(StagePendingError) as pending:
-            await agent.planned_calls([query])
-        await pending.value.send()
-        return await agent.planned_calls([query]), await agent.run(query)
-
-    planned, output = asyncio.run(scenario())
-    assert [c for c, _ in planned] == [Category.EMBEDDINGS]  # the refused call is not re-planned
-    assert output.chunk_ids == _TextRankings.RANKINGS["question"]
-    assert output.details == {
-        "claims": [],
-        "decompose_refused": "Output data may contain inappropriate content",
-    }
-
-
-def test_agent_with_an_answerer_plans_three_stages_then_answers(toy_raw: Path) -> None:
-    query = load_dataset(toy_raw).queries[0].model_copy(update={"query": "Did Wired agree?"})
-    gateway = _AgentGateway()
-    excerpt = Excerpt("Wired", datetime(2023, 10, 1, tzinfo=UTC), "Rates", "Rates rose.")
-    ids = {cid for ranking in _TextRankings.RANKINGS.values() for cid in ranking}
-    answerer = Answerer(gateway, RAG_V1, 64, 2, dict.fromkeys(ids, excerpt))  # type: ignore[arg-type]
-    agent = AgentPipeline(
-        _TextRankings(),  # type: ignore[arg-type]
-        10,
-        Decomposer(gateway, DECOMPOSE_V2, max_tokens=160, max_claims=4),  # type: ignore[arg-type]
-        GatewayEmbedder(gateway),  # type: ignore[arg-type]
-        answerer=answerer,
-        tracer=OFF,
-        name="agent-rag",
-    )
+def test_refused_decomposition_falls_back_to_the_question(toy_raw: Path, tmp_path: Path) -> None:
+    query, api = _query(toy_raw, "Did forbidden things happen?"), _AgentAPI(tmp_path)
 
     async def scenario() -> tuple[list[str], list, QueryOutput]:
-        stages = []
-        while True:
-            try:
-                planned = await agent.planned_calls([query])
-            except StagePendingError as pending:
-                stages.append(pending.stage)
-                await pending.send()
-                continue
+        async with api.gateway() as gateway:
+            agent = _agent(gateway)
+            stages, planned = await _plan(agent, [query])
             return stages, planned, await agent.run(query)
 
     stages, planned, output = asyncio.run(scenario())
-    assert stages == ["question decomposition", "search-query embeddings"]
+    assert len(stages) == 2
+    assert [c for c, _ in planned] == [Category.EMBEDDINGS]  # the refused call is not planned
+    assert output.chunk_ids == _TextRankings.RANKINGS["question"]
+    assert output.details is not None and output.details["claims"] == []
+    assert "inappropriate content" in output.details["decompose_refused"]
+    assert api.chats(DECOMPOSE_V2.system) == 1  # refused once, never sent again
+
+
+def test_agent_with_an_answerer_plans_three_stages_then_answers(
+    toy_raw: Path, tmp_path: Path
+) -> None:
+    query, api = _query(toy_raw, "Did Wired agree?"), _AgentAPI(tmp_path)
+
+    async def scenario() -> tuple[list[str], list, QueryOutput, Answerer]:
+        async with api.gateway() as gateway:
+            answerer = Answerer(gateway, RAG_V1, 64, 2, _EXCERPTS)
+            agent = _agent(gateway, answerer=answerer, tracer=OFF, name="agent-rag")
+            stages, planned = await _plan(agent, [query])
+            return stages, planned, await agent.run(query), answerer
+
+    stages, planned, output, answerer = asyncio.run(scenario())
+    assert [s.split(" (")[1] for s in stages] == [
+        "question decomposition)",
+        "search-query embeddings)",
+        "answers)",
+    ]
     assert [c for c, _ in planned] == [
         Category.GENERATION,
         Category.EMBEDDINGS,
         Category.GENERATION,
     ]
     assert planned[2][1] == answerer.body(query.query, output.chunk_ids or ())
-    assert output.answer == "Wired on rates\nFortune on rates"
+    assert output.answer == "Yes"
     assert output.cost_usd == pytest.approx(2e-6 + 1e-7 + 2e-6)  # each stage counted once
-    assert sum(c is Category.GENERATION for c, _ in gateway.sent) == 2  # no repeats
+    assert api.chats(RAG_V1.system) == 1
+
+
+def test_evidence_loop_searches_again_for_a_missing_report(toy_raw: Path, tmp_path: Path) -> None:
+    query = _query(toy_raw)
+    api = _AgentAPI(
+        tmp_path,
+        checks=["1: FOUND 2\n2: MISSING Fortune rates report October", "1: FOUND 2\n2: FOUND 3"],
+    )
+
+    async def scenario() -> tuple[list[str], QueryOutput, Answerer]:
+        async with api.gateway() as gateway:
+            answerer = Answerer(gateway, RAG_V1, 64, 3, _EXCERPTS)
+            checker = Checker(gateway, CHECK_V1, 96, 3, _EXCERPTS)
+            agent = _agent(gateway, answerer=answerer, checker=checker, tracer=OFF)
+            stages, _ = await _plan(agent, [query])
+            return stages, await agent.run(query), answerer
+
+    stages, output, answerer = asyncio.run(scenario())
+    assert [s.split(" (")[1].rstrip(")") for s in stages] == [
+        "question decomposition",
+        "search-query embeddings",
+        "evidence check",
+        "search-query embeddings",
+        "evidence check",
+        "answers",
+    ]
+    # Top 3 was q0, a0, f0; the check cited a0 (2) only, so the new Fortune chunk f1 takes
+    # the place of the lowest-ranked uncited chunk (f0), which moves down.
+    assert output.chunk_ids == ("d-q:000", "d-a:000", "d-f:001", "d-f:000", "d-w:000", "d-q:001")
+    assert output.details is not None
+    assert output.details["trail"] == [
+        {"missing": ["Fortune rates report October"]},
+        {"ranking_changed": True},
+        {"missing": []},
+    ]
+    assert output.cost_usd == pytest.approx(4 * 2e-6 + 2 * 1e-7)
+    assert api.chats(CHECK_V1.system) == 2
+    assert api.sent[-1] == answerer.body(query.query, output.chunk_ids or ())
 
 
 def test_agent_config_needs_a_gateway_and_dense_retrieval(toy_raw: Path) -> None:
@@ -504,21 +577,21 @@ def test_agent_config_needs_a_gateway_and_dense_retrieval(toy_raw: Path) -> None
     dense = DenseInputs(_StubStore(), "c", {})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="pass a gateway and dense inputs"):
         build_pipeline(config, [], {}, dense=dense)
-    pipeline = build_pipeline(config, [], {}, dense=dense, gateway=_AgentGateway())  # type: ignore[arg-type]
+    pipeline = build_pipeline(config, [], {}, dense=dense, gateway=_FakeGateway())  # type: ignore[arg-type]
     assert isinstance(pipeline, AgentPipeline)
 
     answering = config.model_copy(
         update={"generation": Generation(prompt="rag-v1", context_k=10), "name": "agent-rag"}
     )
     with pytest.raises(ValueError, match="pass a tracer and articles"):
-        build_pipeline(answering, [], {}, dense=dense, gateway=_AgentGateway())  # type: ignore[arg-type]
+        build_pipeline(answering, [], {}, dense=dense, gateway=_FakeGateway())  # type: ignore[arg-type]
     articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
     pipeline = build_pipeline(
         answering,
         [],
         {},
         dense=dense,
-        gateway=_AgentGateway(),
+        gateway=_FakeGateway(),
         tracer=OFF,
         articles=articles,  # type: ignore[arg-type]
     )

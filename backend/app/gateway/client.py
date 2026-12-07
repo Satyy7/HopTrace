@@ -3,14 +3,16 @@
 import asyncio
 import ssl
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx2
 import truststore
 from langsmith.run_helpers import trace
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, PermissionDeniedError
 
 from app.config import Settings
 from app.gateway.budget import BudgetGuard, Category
@@ -58,6 +60,19 @@ class OutOfCreditsError(RuntimeError):
 
 class RunApprovalRequiredError(RuntimeError):
     """A planned run's estimate exceeds $0.25 and no sufficient ``approved_usd`` was given."""
+
+
+class UncachedCallError(RuntimeError):
+    """Raised inside ``Gateway.planning()`` by a call that is not cached: nothing was sent."""
+
+    def __init__(self, category: Category, kind: CallKind, body: Mapping[str, Any]) -> None:
+        """Keep the call's ``category``, ``kind`` and ``body`` so a planner can send it later."""
+        super().__init__(f"{kind} call for {body['model']} is not cached")
+        self.category, self.kind, self.body = category, kind, dict(body)
+
+
+PlannedCalls = list[tuple[Category, dict[str, Any]]]
+_PLANNING: ContextVar[PlannedCalls | None] = ContextVar("gateway_planning", default=None)
 
 
 @dataclass(frozen=True)
@@ -128,6 +143,7 @@ class Gateway:
         self._semaphore = asyncio.Semaphore(concurrency)
         self._reserved = dict.fromkeys(Category, 0.0)
         self._out_of_credits = False
+        self._refused: dict[str, PermissionDeniedError] = {}
 
     def bind_run(self, run_id: str) -> None:
         """Tag later ledger entries with ``run_id``; runs are created after pre-flight."""
@@ -153,18 +169,21 @@ class Gateway:
         self,
         calls: Mapping[Category, Sequence[Mapping[str, Any]]],
         approved_usd: float | None = None,
+        committed_usd: float = 0.0,
     ) -> dict[Category, PreflightReport]:
         """Estimate a planned run per category; refuse it if it needs approval or breaks caps.
 
-        The approval threshold applies to the run's total; each category's estimate is also
-        checked against that category's cap.
+        The approval threshold applies to the run's total, which includes ``committed_usd``:
+        the estimates of the run's earlier stages, already sent. Each category's estimate is
+        also checked against that category's cap.
         """
         reports = {c: preflight(bodies, self._cache, self._prices) for c, bodies in calls.items()}
-        total = sum(r.estimate_usd for r in reports.values())
+        total = committed_usd + sum(r.estimate_usd for r in reports.values())
         uncached = sum(r.calls - r.cached_calls for r in reports.values())
         if total > RUN_APPROVAL_THRESHOLD_USD and (approved_usd is None or total > approved_usd):
+            earlier = f" (${committed_usd:.4f} of it in earlier stages)" if committed_usd else ""
             raise RunApprovalRequiredError(
-                f"estimate ${total:.4f} for {uncached} uncached calls exceeds "
+                f"estimate ${total:.4f}{earlier} for {uncached} uncached calls exceeds "
                 f"${RUN_APPROVAL_THRESHOLD_USD:.2f}; approve it explicitly (CLI: --approve-usd)"
             )
         spent = self._ledger.spent_by_category()
@@ -184,6 +203,22 @@ class Gateway:
     def is_cached(self, body: Mapping[str, Any]) -> bool:
         """Whether ``body`` would be served from the response cache (free)."""
         return self._cache.get(request_key(body)) is not None
+
+    @contextmanager
+    def planning(self) -> Iterator[PlannedCalls]:
+        """Serve calls from the cache only and list them; sends nothing.
+
+        Inside the block, a call that is not cached raises ``UncachedCallError`` and a call
+        the provider refused earlier in this process raises that refusal again. Cache hits
+        are listed (category, body) but not written to the ledger. The block is per task
+        (a context variable), so other tasks keep sending normally.
+        """
+        calls: PlannedCalls = []
+        token = _PLANNING.set(calls)
+        try:
+            yield calls
+        finally:
+            _PLANNING.reset(token)
 
     async def chat(self, category: Category, body: Mapping[str, Any]) -> CallResult:
         """Send a chat-completions body built by ``app.gateway.models.chat_body``."""
@@ -223,7 +258,15 @@ class Gateway:
         self, category: Category, kind: CallKind, body: Mapping[str, Any]
     ) -> CallResult:
         key = request_key(body)
+        if key in self._refused:  # a refusal is not cached on disk; do not send it twice
+            raise self._refused[key]
         cached = self._cache.get(key)
+        planned = _PLANNING.get()
+        if planned is not None:
+            if cached is None:
+                raise UncachedCallError(category, kind, body)
+            planned.append((category, dict(body)))
+            return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
         if cached is not None:
             self._record(category, kind, body, key, cached, 0.0, "cache", None)
             return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
@@ -240,6 +283,9 @@ class Gateway:
                 start = time.perf_counter()
                 response = await self._send(kind, body)
                 latency_ms = (time.perf_counter() - start) * 1000
+        except PermissionDeniedError as exc:  # e.g. the provider's content filter (HTTP 403)
+            self._refused[key] = exc
+            raise
         except APIStatusError as exc:
             if exc.status_code != 402:
                 raise

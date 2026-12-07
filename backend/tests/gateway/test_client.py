@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI, BadRequestError
+from openai import AsyncOpenAI, BadRequestError, PermissionDeniedError
 
 from app.gateway.budget import CAPS_USD, BudgetGuard, Category, CategoryCapError, HardStopError
 from app.gateway.cache import ResponseCache
@@ -17,6 +17,7 @@ from app.gateway.client import (
     ProviderMismatchError,
     ReasoningNotDisabledError,
     RunApprovalRequiredError,
+    UncachedCallError,
     provider_matches,
 )
 from app.gateway.ledger import Ledger
@@ -284,6 +285,58 @@ def test_preflight_over_threshold_needs_matching_approval(
     assert gw.preflight(Category.GENERATION, big, approved_usd=0.31).estimate_usd == pytest.approx(
         0.3
     )
+
+
+def test_approval_counts_earlier_stages(stores: tuple[ResponseCache, Ledger]) -> None:
+    prices = PriceSnapshot("t", {GENERATOR.model: Price(0.0, 1e-3, 0.0, "alibaba")})
+    gw = make_gateway(FakeOpenRouter(ok(chat_response())), stores, prices=prices)
+    stage = {Category.GENERATION: [chat_body(GENERATOR, [], max_tokens=100)]}  # ~$0.10
+    assert gw.preflight_run(stage, committed_usd=0.1)
+    with pytest.raises(RunApprovalRequiredError, match=r"\$0\.2000 of it in earlier stages"):
+        gw.preflight_run(stage, committed_usd=0.2)
+    assert gw.preflight_run(stage, approved_usd=0.31, committed_usd=0.2)
+
+
+def test_planning_serves_the_cache_and_stops_at_an_uncached_call(
+    tmp_path: Path, stores: tuple[ResponseCache, Ledger]
+) -> None:
+    fake = FakeOpenRouter(ok(chat_response()))
+    gw = make_gateway(fake, stores)
+    other = chat_body(GENERATOR, [{"role": "user", "content": "Capital of Spain?"}], max_tokens=8)
+    asyncio.run(gw.chat(Category.GENERATION, BODY))
+
+    async def plan() -> list:
+        with gw.planning() as calls:
+            assert (await gw.chat(Category.GENERATION, BODY)).text == "Paris"
+            with pytest.raises(UncachedCallError) as uncached:
+                await gw.chat(Category.GENERATION, other)
+        assert (uncached.value.category, uncached.value.kind) == (Category.GENERATION, "chat")
+        assert uncached.value.body == other
+        return calls
+
+    assert asyncio.run(plan()) == [(Category.GENERATION, BODY)]
+    assert len(fake.requests) == 1  # planning sent nothing
+    con = sqlite3.connect(tmp_path / "l.sqlite")
+    assert con.execute("SELECT count(*) FROM calls").fetchone() == (1,)  # hits not ledgered
+    con.close()
+
+
+def test_a_refusal_is_not_sent_twice(stores: tuple[ResponseCache, Ledger]) -> None:
+    refusal = {"error": {"message": "Output data may contain inappropriate content", "code": 403}}
+    fake = FakeOpenRouter(lambda _: (403, refusal, {}))
+    gw = make_gateway(fake, stores)
+    with pytest.raises(PermissionDeniedError):
+        asyncio.run(gw.chat(Category.GENERATION, BODY))
+    with pytest.raises(PermissionDeniedError):
+        asyncio.run(gw.chat(Category.GENERATION, BODY))
+
+    async def plan() -> None:
+        with gw.planning():
+            await gw.chat(Category.GENERATION, BODY)
+
+    with pytest.raises(PermissionDeniedError):
+        asyncio.run(plan())
+    assert len(fake.requests) == 1
 
 
 def test_concurrency_bounds(stores: tuple[ResponseCache, Ledger]) -> None:

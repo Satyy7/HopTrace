@@ -7,6 +7,7 @@ from app.config import REPO_ROOT
 from app.eval.config import (
     BM25,
     Agent,
+    Correction,
     DenseRetrieval,
     Generation,
     Hybrid,
@@ -206,3 +207,23 @@ def test_agent_section_needs_the_api_embedder_and_no_reranker() -> None:
         )
     with pytest.raises(ValidationError, match="unknown prompt"):
         Agent(decompose_prompt="rag-v1")
+
+
+def test_agent_correction_needs_generation() -> None:
+    base = {"name": "x", "chunkset": "chunks-0123456789ab"}
+    qwen3 = DenseRetrieval(kind="dense", embedder="qwen3-embedding-8b")
+    agent = Agent(correction=Correction())
+    with pytest.raises(ValidationError, match=r"add a \[generation\] section"):
+        RunConfig(**base, retrieval=qwen3, agent=agent)
+    generation = Generation(prompt="rag-v1", context_k=10)
+    config = RunConfig(**base, retrieval=qwen3, agent=agent, generation=generation)
+    assert config.canonical()["agent"]["correction"] == {
+        "check_prompt": "check-v1",
+        "max_rounds": 2,
+        "per_query": 2,
+        "max_tokens": 96,
+    }
+    with pytest.raises(ValidationError, match="unknown prompt"):
+        Correction(check_prompt="decompose-v2")
+    with pytest.raises(ValidationError):
+        Correction(max_rounds=4)

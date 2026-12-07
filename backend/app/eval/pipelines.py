@@ -12,9 +12,10 @@ from typing import Any, Literal, Protocol
 import numpy as np
 from openai import PermissionDeniedError
 
+from app.agent.check import Checker, Verdict
 from app.agent.decompose import Decomposer
-from app.agent.graph import build_graph
-from app.agent.prompts import get_decompose_prompt
+from app.agent.graph import Correction, build_graph
+from app.agent.prompts import get_check_prompt, get_decompose_prompt
 from app.data.chunking import Chunk
 from app.data.gold import GoldFact
 from app.data.multihop import Article, Query
@@ -29,7 +30,8 @@ from app.eval.config import (
     RunConfig,
 )
 from app.gateway.budget import Category
-from app.gateway.client import Gateway
+from app.gateway.cache import request_key
+from app.gateway.client import Gateway, PlannedCalls, UncachedCallError
 from app.gateway.models import GENERATOR, RERANKERS, chat_body, rerank_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Excerpt, Prompt, get_prompt
@@ -324,20 +326,26 @@ class Answerer:
 class AgentPipeline:
     """The agent: decompose the question, retrieve for each search query, then answer.
 
-    Runs the agent graph (decompose -> retrieve, then -> answer when an ``answerer`` is
-    given). Every search query, and the question itself if ``include_question``, is
-    embedded in one request and gets the full dense retrieval; the rankings are interleaved
-    round-robin (question first), deduplicated and cut to ``depth``. The question's top
-    ``question_lead`` chunks, if set, come before the interleaving.
+    Runs the agent graph (decompose -> retrieve, the evidence loop with a ``checker``, then
+    -> answer with an ``answerer``). Every search query, and the question itself if
+    ``include_question``, is embedded in one request and gets the full dense retrieval; the
+    rankings are interleaved round-robin (question first), deduplicated and cut to
+    ``depth``. The question's top ``question_lead`` chunks, if set, come before the
+    interleaving.
 
-    Planning is staged, because later calls depend on earlier results: until every
-    decomposition is cached, ``planned_calls`` raises ``StagePendingError`` with those
-    calls; when answering, it does the same for the embedding calls, whose results decide
-    the answer prompts. Decompositions and rankings are memoized per question, so planning
-    and the run share them; each query's cost counts every stage once.
+    With a ``checker``, the top ``checker.context_k`` chunks are checked; each missing
+    report's new query adds up to ``per_query`` unseen chunks, which take the places of the
+    lowest-ranked chunks the check did not cite (kept chunks keep their order, new ones
+    follow). At most ``max_rounds`` searches.
 
-    A question the provider's content filter refuses to decompose (HTTP 403) is searched
-    as-is; the refusal is kept in the query's ``details``.
+    Planning simulates every question's graph with the gateway serving the cache only.
+    Later calls depend on earlier results, so the first uncached call of each question
+    forms a stage: ``planned_calls`` raises ``StagePendingError`` with those calls, and once
+    they are sent it simulates again, until every question runs from the cache. A query's
+    cost is what its calls cost when sent.
+
+    A question or check the provider's content filter refuses (HTTP 403) is searched
+    as-is or left unchecked; the refusal is kept in the query's ``details``.
     """
 
     def __init__(
@@ -350,6 +358,9 @@ class AgentPipeline:
         include_question: bool = True,
         question_lead: int = 0,
         answerer: Answerer | None = None,
+        checker: Checker | None = None,
+        max_rounds: int = 2,
+        per_query: int = 2,
         tracer: Tracer | None = None,
         name: str = "agent",
     ) -> None:
@@ -359,98 +370,133 @@ class AgentPipeline:
         """
         self._dense, self._depth = dense, depth
         self._decomposer, self._embedder = decomposer, embedder
-        self._include_question, self._answerer = include_question, answerer
-        self._question_lead = question_lead
+        self._gateway = decomposer.gateway
+        self._include_question, self._question_lead = include_question, question_lead
+        self._answerer, self._checker, self._per_query = answerer, checker, per_query
         self._tracer, self._name = tracer, name
-        self._claims: dict[str, tuple[tuple[str, ...], float]] = {}
-        self._refused: dict[str, str] = {}
-        self._rankings: dict[str, tuple[tuple[str, ...], float]] = {}
+        self._refused: dict[str, dict[str, str]] = {}
+        self._ranked: dict[tuple[str, bytes], tuple[str, ...]] = {}
+        self._calls: dict[str, PlannedCalls] = {}
+        self._paid: dict[str, float] = {}
+        self._stages = 0
         answer = answerer.answer if answerer is not None else None
-        self._graph = build_graph(self._decompose, self._retrieve, answer)
+        correction = (
+            Correction(self._check, self._research, max_rounds) if checker is not None else None
+        )
+        self._graph = build_graph(self._decompose, self._retrieve, answer, correction)
 
     async def _decompose(self, question: str) -> tuple[tuple[str, ...], float]:
-        if question not in self._claims:
-            try:
-                self._claims[question] = await self._decomposer.claims(question)
-            except PermissionDeniedError as error:
-                self._claims[question], self._refused[question] = ((), 0.0), error.message
-        return self._claims[question]
+        try:
+            return await self._decomposer.claims(question)
+        except PermissionDeniedError as error:
+            self._refused.setdefault(question, {})["decompose_refused"] = error.message
+            return (), 0.0
+
+    async def _check(
+        self, question: str, claims: tuple[str, ...], ranking: tuple[str, ...]
+    ) -> tuple[Verdict, float]:
+        assert self._checker is not None
+        try:
+            return await self._checker.check(question, claims, ranking)
+        except PermissionDeniedError as error:
+            self._refused.setdefault(question, {})["check_refused"] = error.message
+            return Verdict(), 0.0
 
     def _texts(self, question: str, claims: Sequence[str]) -> list[str]:
         texts = [question] if self._include_question or not claims else []
         return list(dict.fromkeys([*texts, *claims]))
 
+    async def _search(self, texts: Sequence[str]) -> tuple[list[tuple[str, ...]], float]:
+        """Embed ``texts`` in one request and rank each (rankings memoized per vector)."""
+        vectors, cost = await self._embedder.embed_queries_with_cost(list(texts))
+
+        async def rank(text: str, vector: np.ndarray) -> tuple[str, ...]:
+            key = (text, np.asarray(vector).tobytes())
+            if key not in self._ranked:
+                self._ranked[key] = await self._dense.ranking(text, vector)
+            return self._ranked[key]
+
+        rankings = await asyncio.gather(*(rank(t, v) for t, v in zip(texts, vectors, strict=True)))
+        return list(rankings), cost
+
     async def _retrieve(
         self, question: str, claims: tuple[str, ...]
     ) -> tuple[tuple[str, ...], float]:
-        if question not in self._rankings:
-            texts = self._texts(question, claims)
-            vectors, cost = await self._embedder.embed_queries_with_cost(texts)
-            rankings = await asyncio.gather(
-                *(self._dense.ranking(t, v) for t, v in zip(texts, vectors, strict=True))
-            )
-            lead = rankings[0][: self._question_lead] if texts[0] == question else ()
-            rounds = (cid for cid in chain.from_iterable(zip_longest(*rankings)) if cid)
-            merged = dict.fromkeys(chain(lead, rounds))
-            self._rankings[question] = (tuple(merged)[: self._depth], cost)
-        return self._rankings[question]
+        texts = self._texts(question, claims)
+        rankings, cost = await self._search(texts)
+        lead = rankings[0][: self._question_lead] if texts[0] == question else ()
+        rounds = (cid for cid in chain.from_iterable(zip_longest(*rankings)) if cid)
+        return tuple(dict.fromkeys(chain(lead, rounds)))[: self._depth], cost
 
-    async def _each(self, queries: Sequence[Query], step: Callable[[str], Awaitable[Any]]) -> None:
-        semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
+    async def _research(
+        self, verdict: Verdict, ranking: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], float]:
+        assert self._checker is not None
+        rankings, cost = await self._search(verdict.missing)
+        context = ranking[: self._checker.context_k]
+        picks = [[c for c in r if c not in context][: self._per_query] for r in rankings]
+        fresh = list(dict.fromkeys(c for c in chain.from_iterable(zip_longest(*picks)) if c))
+        cited = {context[i - 1] for i in verdict.cited if i <= len(context)}
+        replaceable = [c for c in reversed(context) if c not in cited]  # lowest-ranked first
+        fresh = fresh[: len(replaceable)]
+        dropped = set(replaceable[: len(fresh)])
+        top = [c for c in context if c not in dropped] + fresh
+        return tuple(dict.fromkeys(chain(top, ranking)))[: self._depth], cost
 
-        async def one(question: str) -> None:
-            async with semaphore:
-                await step(question)
+    def _step(self, call: UncachedCallError) -> str:
+        if call.kind == "embedding":
+            return "search-query embeddings"
+        system = call.body["messages"][0]["content"]
+        steps = {self._decomposer.prompt.system: "question decomposition"}
+        if self._checker is not None:
+            steps[self._checker.prompt.system] = "evidence check"
+        if self._answerer is not None:
+            steps[self._answerer.prompt.system] = "answers"
+        return steps.get(system, "generation")
 
-        await asyncio.gather(*(one(q.query) for q in queries))
+    async def _send(self, calls: Sequence[UncachedCallError]) -> None:
+        async def one(call: UncachedCallError) -> None:
+            send = self._gateway.chat if call.kind == "chat" else self._gateway.embed
+            try:
+                result = await send(call.category, call.body)
+            except PermissionDeniedError:
+                return  # the gateway keeps the refusal; planning sees it again
+            self._paid[request_key(call.body)] = result.cost_usd
 
-    async def _retrieve_question(self, question: str) -> None:
-        await self._retrieve(question, (await self._decompose(question))[0])
+        await asyncio.gather(*(one(c) for c in calls))
 
     async def planned_calls(self, queries: Sequence[Query]) -> list[PlannedCall]:
-        """List every paid call, raising ``StagePendingError`` for an uncached stage."""
-        gateway = self._decomposer.gateway
-        decompositions = [(Category.GENERATION, self._decomposer.body(q.query)) for q in queries]
-        if not all(
-            q.query in self._claims or gateway.is_cached(body)
-            for q, (_, body) in zip(queries, decompositions, strict=True)
-        ):
+        """List every paid call, raising ``StagePendingError`` for each uncached stage."""
+        pending: dict[str, UncachedCallError] = {}
+        semaphore = asyncio.Semaphore(_PLAN_CONCURRENCY)
+
+        async def plan(question: str) -> None:
+            async with semaphore:
+                with self._gateway.planning() as calls:
+                    try:
+                        await self._graph.ainvoke({"question": question, "cost_usd": 0.0})
+                    except UncachedCallError as uncached:
+                        pending.setdefault(request_key(uncached.body), uncached)
+                        return
+                self._calls[question] = calls
+
+        await asyncio.gather(*(plan(q) for q in dict.fromkeys(q.query for q in queries)))
+        if pending:
+            self._stages += 1
+            steps = ", ".join(sorted({self._step(c) for c in pending.values()}))
+            calls = list(pending.values())
             raise StagePendingError(
-                "question decomposition",
-                decompositions,
-                lambda: self._each(queries, self._decompose),
+                f"agent stage {self._stages} ({steps})",
+                [(c.category, c.body) for c in calls],
+                lambda: self._send(calls),
             )
-        await self._each(queries, self._decompose)
-        sent = [
-            c for q, c in zip(queries, decompositions, strict=True) if q.query not in self._refused
-        ]
-        per_query = {
-            q.query: self._embedder.query_bodies(self._texts(q.query, self._claims[q.query][0]))
-            for q in queries
-        }
-        embeddings = [(Category.EMBEDDINGS, b) for bodies in per_query.values() for b in bodies]
-        if self._answerer is None:
-            return sent + embeddings
-        if not all(
-            question in self._rankings or all(gateway.is_cached(b) for b in bodies)
-            for question, bodies in per_query.items()
-        ):
-            raise StagePendingError(
-                "search-query embeddings",
-                embeddings,
-                lambda: self._each(queries, self._retrieve_question),
-            )
-        await self._each(queries, self._retrieve_question)
-        answers = [
-            (Category.GENERATION, self._answerer.body(q.query, self._rankings[q.query][0]))
-            for q in queries
-        ]
-        return sent + embeddings + answers
+        return [call for q in queries for call in self._calls[q.query]]
 
     async def run(self, query: Query) -> QueryOutput:
         """Return the merged ranking and, with an answerer, the answer.
 
-        ``details`` holds the search queries (and a content-filter refusal, if any).
+        ``details`` holds the search queries, the evidence loop's trail (with a checker)
+        and any content-filter refusal.
         """
         trace = (
             self._tracer.root(
@@ -461,10 +507,13 @@ class AgentPipeline:
         )
         with trace:
             state = await self._graph.ainvoke({"question": query.query, "cost_usd": 0.0})
+        paid = sum(self._paid.get(request_key(b), 0.0) for _, b in self._calls.get(query.query, []))
         details: dict[str, Any] = {"claims": list(state["claims"])}
-        if query.query in self._refused:
-            details["decompose_refused"] = self._refused[query.query]
-        return QueryOutput(state["ranking"], state.get("answer"), state["cost_usd"], details)
+        if self._checker is not None:
+            details["trail"] = state["trail"]
+        details.update(self._refused.get(query.query, {}))
+        cost = state["cost_usd"] + paid
+        return QueryOutput(state["ranking"], state.get("answer"), cost, details)
 
 
 class GeneratingPipeline:
@@ -636,15 +685,22 @@ def _agent_pipeline(
     agent, generation = config.agent, config.generation
     if agent is None or gateway is None or not isinstance(retriever, DensePipeline):
         raise ValueError(f"{config.name} runs the agent: pass a gateway and dense inputs")
-    answerer = None
+    answerer = checker = None
     if generation is not None:
         if tracer is None or articles is None:
             raise ValueError(f"{config.name} answers with the agent: pass a tracer and articles")
         prompt = get_prompt(generation.prompt)
         excerpts = excerpts_for(chunks, articles)
-        answerer = Answerer(
-            gateway, prompt, generation.max_tokens, generation.context_k or 0, excerpts
-        )
+        context_k = generation.context_k or 0
+        answerer = Answerer(gateway, prompt, generation.max_tokens, context_k, excerpts)
+        if (loop := agent.correction) is not None:
+            check_prompt = get_check_prompt(loop.check_prompt)
+            checker = Checker(gateway, check_prompt, loop.max_tokens, context_k, excerpts)
+    limits = (
+        {"max_rounds": agent.correction.max_rounds, "per_query": agent.correction.per_query}
+        if agent.correction is not None
+        else {}
+    )
     decomposer = Decomposer(
         gateway, get_decompose_prompt(agent.decompose_prompt), agent.max_tokens, agent.max_claims
     )
@@ -656,6 +712,8 @@ def _agent_pipeline(
         include_question=agent.include_question,
         question_lead=agent.question_lead or 0,
         answerer=answerer,
+        checker=checker,
+        **limits,
         tracer=tracer,
         name=config.name,
     )

@@ -18,7 +18,7 @@ from typing import Any, Literal
 import httpx2
 import truststore
 
-from app.agent.prompts import get_decompose_prompt
+from app.agent.prompts import get_check_prompt, get_decompose_prompt
 from app.artifacts import write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
@@ -420,12 +420,17 @@ def _preflight_calls(
     calls: Sequence[tuple[Category, dict[str, Any]]],
     approved_usd: float | None,
     stage: str = "",
+    committed_usd: float = 0.0,
 ) -> dict[Category, PreflightReport]:
-    """Pre-flight ``calls`` as one run (approval on the total) and print each category."""
+    """Pre-flight ``calls`` as one run and print each category.
+
+    Approval applies to the run's total: these calls plus ``committed_usd``, the estimates
+    of the run's stages already sent.
+    """
     planned: dict[Category, list[dict[str, Any]]] = defaultdict(list)
     for category, body in calls:
         planned[category].append(body)
-    reports = gateway.preflight_run(planned, approved_usd=approved_usd)
+    reports = gateway.preflight_run(planned, approved_usd=approved_usd, committed_usd=committed_usd)
     for category, report in reports.items():
         label = f"{stage}: {category}" if stage else str(category)
         if category is Category.GENERATION:
@@ -436,7 +441,7 @@ def _preflight_calls(
 
 def _agent_manifest(agent: Agent) -> dict[str, Any]:
     prompt = get_decompose_prompt(agent.decompose_prompt)
-    return {
+    manifest: dict[str, Any] = {
         "decompose_prompt": prompt.name,
         "decompose_prompt_sha256": prompt.sha256(),
         "model": GENERATOR.model,
@@ -447,6 +452,13 @@ def _agent_manifest(agent: Agent) -> dict[str, Any]:
         "include_question": agent.include_question,
         "question_lead": agent.question_lead,
     }
+    if (loop := agent.correction) is not None:
+        check = get_check_prompt(loop.check_prompt)
+        manifest["correction"] = {
+            **loop.model_dump(mode="json"),
+            "check_prompt_sha256": check.sha256(),
+        }
+    return manifest
 
 
 def _metadata(
@@ -534,13 +546,15 @@ async def _run_eval(
         )
         run: tuple[str, Path] | None = None
         if gateway is not None and paid_stages:
+            committed = 0.0
             while True:
                 try:
                     calls = await pipeline.planned_calls(inputs.queries)
                 except StagePendingError as pending:
                     report = _preflight_calls(
-                        gateway, pending.calls, args.approve_usd, pending.stage
+                        gateway, pending.calls, args.approve_usd, pending.stage, committed
                     )
+                    committed += sum(r.estimate_usd for r in report.values())
                     extra.setdefault("stages", {})[pending.stage] = {
                         str(c): _preflight_dict(r) for c, r in report.items()
                     }
@@ -553,7 +567,7 @@ async def _run_eval(
                     await pending.send()
                     continue
                 break
-            reports = _preflight_calls(gateway, calls, args.approve_usd)
+            reports = _preflight_calls(gateway, calls, args.approve_usd, committed_usd=committed)
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None

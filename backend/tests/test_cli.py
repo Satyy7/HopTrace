@@ -650,17 +650,17 @@ def test_agent_eval_preflights_each_stage_before_sending_it(
     # A dry run estimates the first stage and sends none of it.
     assert main(["eval", str(config), "--split", "dev", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "pre-flight (question decomposition: generation, upper bound" in out
+    assert "pre-flight (agent stage 1 (question decomposition): generation, upper bound" in out
     assert "later calls are estimated after this stage" in out and chats() == 0
 
     assert main(["eval", str(config), "--split", "dev"]) == 0
     out = capsys.readouterr().out
-    assert "pre-flight (embeddings): 4 calls, 0 cached" in out
+    assert "pre-flight (agent stage 2 (search-query embeddings): embeddings): 4 calls, 0" in out
     assert "agent on dev: 4 queries, 0 errors" in out and chats() == 4
     [run_dir] = (tmp_path / "runs" / "eval").iterdir()
     manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
     assert manifest["agent"]["decompose_prompt"] == "decompose-v2"
-    assert manifest["stages"]["question decomposition"]["generation"]["calls"] == 4
+    assert manifest["stages"]["agent stage 1 (question decomposition)"]["generation"]["calls"] == 4
     row = json.loads((run_dir / "results.jsonl").read_text("utf-8").splitlines()[0])
     assert row["details"] == {
         "claims": ["Wired on the first report", "Fortune on the second report"]
@@ -681,9 +681,29 @@ def test_agent_eval_preflights_each_stage_before_sending_it(
     )
     assert main(["eval", str(answering), "--split", "dev"]) == 0
     out = capsys.readouterr().out
-    assert "pre-flight (generation, upper bound: full max_tokens output): 8 calls, 4 cached" in out
+    assert "pre-flight (agent stage 1 (answers): generation, upper bound" in out
+    assert "pre-flight (generation, upper bound: full max_tokens output): 8 calls, 8 cached" in out
     assert "agent-rag on dev: 4 queries, 0 errors" in out and "answer accuracy" in out
     assert chats() == 8  # four decompositions, then four answers
+
+    # The evidence loop adds a check stage. The fake's reply names no missing report, so
+    # the answers are the cached ones.
+    checking = tmp_path / "agent-check.toml"
+    checking.write_text(
+        answering.read_text("utf-8").replace('"agent-rag"', '"agent-check"')
+        + "[agent.correction]\nmax_rounds = 1\n",
+        encoding="utf-8",
+    )
+    assert main(["eval", str(checking), "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-flight (agent stage 1 (evidence check): generation" in out
+    assert "agent-check on dev: 4 queries, 0 errors" in out and chats() == 12
+    run_dir = max((tmp_path / "runs" / "eval").glob("agent-check-*"))
+    manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+    assert manifest["agent"]["correction"]["max_rounds"] == 1
+    assert len(manifest["agent"]["correction"]["check_prompt_sha256"]) == 64
+    row = json.loads((run_dir / "results.jsonl").read_text("utf-8").splitlines()[0])
+    assert row["details"]["trail"] == [{"missing": []}]
 
 
 def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(
