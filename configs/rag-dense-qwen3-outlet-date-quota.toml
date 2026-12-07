@@ -1,0 +1,15 @@
+name = "rag-dense-qwen3-outlet-date-quota"
+description = "RAG over dense-qwen3-outlet-date-quota retrieval (top 50); the top 10 chunks, labelled with source, time and title, go to the generator."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[generation]
+prompt = "rag-v1"
+max_tokens = 64
+context_k = 10

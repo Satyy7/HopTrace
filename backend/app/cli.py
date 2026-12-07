@@ -398,11 +398,17 @@ def _preflight_dict(report: PreflightReport) -> dict[str, Any]:
     }
 
 
-def _sources(
+def _metadata(
     index: DenseIndex, chunks: Sequence[Chunk], articles: Mapping[str, Article]
-) -> list[str]:
+) -> list[dict[str, str]]:
+    """Each indexed chunk's outlet and UTC publication day, for the Qdrant payload."""
     doc_of = {c.chunk_id: c.doc_id for c in chunks}
-    return [articles[doc_of[cid]].source for cid in index.chunk_ids]
+    rows = []
+    for cid in index.chunk_ids:
+        article = articles[doc_of[cid]]
+        day = article.published_at.astimezone(UTC).date().isoformat()
+        rows.append({"source": article.source, "day": day})
+    return rows
 
 
 async def _dense_inputs(
@@ -417,7 +423,7 @@ async def _dense_inputs(
     """Load the index into Qdrant and embed the split's queries (API embedder if given)."""
     built_from = _index_inputs(settings, config.chunkset, retrieval)
     index = load_index(settings.data_dir / "indexes", index_id(built_from))
-    await store.load(index, _sources(index, chunks, inputs.articles))
+    await store.load(index, _metadata(index, chunks, inputs.articles))
     queries = [q.query for q in inputs.queries]
     if embedder is None:
         vectors = LocalEmbedder(_models_dir(settings)).embed_queries(queries)
@@ -559,7 +565,7 @@ def _index(args: argparse.Namespace) -> int:
 
     async def load() -> bool:
         async with QdrantStore(settings.qdrant_url) as store:
-            return await store.load(index, _sources(index, chunks, articles))
+            return await store.load(index, _metadata(index, chunks, articles))
 
     uploaded = asyncio.run(load())
     print(f"{idx}: {'built' if built else 'already built'} at {path}")

@@ -2,7 +2,7 @@
 
 import asyncio
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, zip_longest
 from typing import Any, Literal, Protocol
@@ -24,6 +24,7 @@ from app.gateway.client import Gateway
 from app.gateway.models import GENERATOR, chat_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Excerpt, Prompt, get_prompt
+from app.retrieval.dates import find_days
 from app.retrieval.outlets import OutletMatcher
 from app.retrieval.qdrant import QdrantStore
 
@@ -104,8 +105,9 @@ class DenseInputs:
 class DensePipeline(_Free):
     """Returns the ``depth`` chunks nearest to the query vector (exact cosine search).
 
-    With an outlet ``mode`` (see ``DenseRetrieval``), questions that name outlets found by
-    ``outlets`` also search those outlets' chunks; every ranking is still ``depth`` long.
+    With an outlet ``mode`` or ``dates`` (see ``DenseRetrieval``), questions that name
+    outlets (found by ``outlets``) or publication days also search those outlets' or days'
+    chunks; every ranking is still ``depth`` long.
     """
 
     def __init__(
@@ -114,16 +116,25 @@ class DensePipeline(_Free):
         depth: int,
         mode: Literal["filter", "quota"] | None = None,
         outlets: OutletMatcher | None = None,
+        *,
+        dates: bool = False,
     ) -> None:
         """Search ``dense.collection`` with the precomputed query vectors."""
         if (mode is None) != (outlets is None):
             raise ValueError("an outlet mode needs an outlet matcher, and only then")
+        if dates and mode == "filter":
+            raise ValueError("date rankings are interleaved: use them with the outlet quota")
         self._dense, self._depth = dense, depth
-        self._mode, self._outlets = mode, outlets
+        self._mode, self._outlets, self._dates = mode, outlets, dates
 
-    async def _search(self, vector: list[float], sources: Sequence[str] | None) -> list[str]:
+    async def _search(
+        self,
+        vector: list[float],
+        sources: Sequence[str] | None = None,
+        days: Sequence[str] | None = None,
+    ) -> list[str]:
         hits = await self._dense.store.search(
-            self._dense.collection, vector, self._depth, sources=sources
+            self._dense.collection, vector, self._depth, sources=sources, days=days
         )
         return [chunk_id for chunk_id, _ in hits]
 
@@ -131,13 +142,16 @@ class DensePipeline(_Free):
         """Return the nearest chunk IDs, best first."""
         vector = self._dense.query_vectors[query.qid].tolist()
         named = self._outlets.find(query.query) if self._outlets is not None else ()
-        if not named:
-            return QueryOutput(tuple(await self._search(vector, None)), None)
+        days = find_days(query.query) if self._dates else ()
+        if not named and not days:
+            return QueryOutput(tuple(await self._search(vector)), None)
+        ranked: Iterable[str]
         if self._mode == "filter":
-            searches = [self._search(vector, named), self._search(vector, None)]
+            searches = [self._search(vector, named), self._search(vector)]
             ranked = chain.from_iterable(await asyncio.gather(*searches))
         else:
-            searches = [self._search(vector, [o]) for o in named] + [self._search(vector, None)]
+            searches = [self._search(vector, named or None, [day]) for day in days]
+            searches += [self._search(vector, [o]) for o in named] + [self._search(vector)]
             rounds = zip_longest(*await asyncio.gather(*searches))
             ranked = (cid for cid in chain.from_iterable(rounds) if cid is not None)
         return QueryOutput(tuple(dict.fromkeys(ranked))[: self._depth], None)
@@ -232,15 +246,17 @@ def _retriever(
             return OraclePipeline(gold, config.retrieval_depth)
         case RandomRetrieval(seed=seed):
             return RandomPipeline([c.chunk_id for c in chunks], config.retrieval_depth, seed)
-        case DenseRetrieval(outlets=mode):
+        case DenseRetrieval(outlets=mode, dates=dates):
             if dense is None:
                 raise ValueError(f"{config.name} retrieves densely: pass the dense inputs")
-            if mode is None:
-                return DensePipeline(dense, config.retrieval_depth)
-            if articles is None:
-                raise ValueError(f"{config.name} matches outlet names: pass the articles")
-            matcher = OutletMatcher(a.source for a in articles.values())
-            return DensePipeline(dense, config.retrieval_depth, mode, matcher)
+            matcher = None
+            if mode is not None:
+                if articles is None:
+                    raise ValueError(f"{config.name} matches outlet names: pass the articles")
+                matcher = OutletMatcher(a.source for a in articles.values())
+            return DensePipeline(
+                dense, config.retrieval_depth, mode, matcher, dates=dates is not None
+            )
         case NoRetrieval():
             return None
 

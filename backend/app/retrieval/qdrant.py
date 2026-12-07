@@ -7,12 +7,13 @@ from the environment are ignored.
 Search is exact (brute force) by default: at a few thousand points it is cheap, and it makes
 results deterministic, so an eval measures the embedder, not approximate-search noise.
 
-Each point carries its chunk ID and its article's outlet (``source``), so a search can be
-restricted to outlets a question names. The payload layout is part of the collection name:
-changing it loads a new collection instead of altering one an earlier run used.
+Each point carries its chunk ID, its article's outlet (``source``) and UTC publication day
+(``day``, ``YYYY-MM-DD``), so a search can be restricted to outlets or days a question names.
+The payload layout is part of the collection name: changing it loads a new collection
+instead of altering one an earlier run used.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx2
@@ -20,7 +21,7 @@ import httpx2
 from app.retrieval.index import DenseIndex
 
 UPSERT_BATCH = 256
-PAYLOAD_LAYOUT = "s1"  # payload {chunk_id, source}
+PAYLOAD_LAYOUT = "s2"  # payload {chunk_id, source, day}
 
 
 def collection_name(index_id: str) -> str:
@@ -92,17 +93,17 @@ class QdrantStore:
         body = await self._request("POST", f"/collections/{name}/points/count", {"exact": True})
         return int(body["result"]["count"])
 
-    async def load(self, index: DenseIndex, sources: Sequence[str]) -> bool:
+    async def load(self, index: DenseIndex, metadata: Sequence[Mapping[str, str]]) -> bool:
         """Make ``collection_name(index.index_id)`` hold exactly the index; True if it uploaded.
 
-        ``sources[row]`` is the outlet of the chunk in row ``row``. An existing collection
-        with every point is reused. A partial one (an interrupted load) is completed: upserts
-        are idempotent because point IDs are row numbers. A collection whose vector settings
-        differ from the index is refused, never replaced.
+        ``metadata[row]`` is the payload (besides ``chunk_id``) of the chunk in row ``row``.
+        An existing collection with every point is reused. A partial one (an interrupted
+        load) is completed: upserts are idempotent because point IDs are row numbers. A
+        collection whose vector settings differ from the index is refused, never replaced.
         """
         name, expected = collection_name(index.index_id), len(index.chunk_ids)
-        if len(sources) != expected:
-            raise QdrantError(f"{len(sources)} sources for {expected} indexed chunks")
+        if len(metadata) != expected:
+            raise QdrantError(f"metadata for {len(metadata)} chunks, {expected} indexed")
         info = await self._collection(name)
         if info is None:
             vectors = {"size": index.dim, "distance": "Cosine"}
@@ -119,7 +120,7 @@ class QdrantStore:
                 {
                     "id": row,
                     "vector": index.vectors[row].tolist(),
-                    "payload": {"chunk_id": index.chunk_ids[row], "source": sources[row]},
+                    "payload": {"chunk_id": index.chunk_ids[row], **metadata[row]},
                 }
                 for row in rows
             ]
@@ -141,11 +142,13 @@ class QdrantStore:
         limit: int,
         *,
         sources: Sequence[str] | None = None,
+        days: Sequence[str] | None = None,
         exact: bool = True,
     ) -> list[tuple[str, float]]:
         """Top ``limit`` chunk IDs with cosine scores, best first.
 
-        With ``sources``, only chunks from those outlets are searched.
+        With ``sources`` and/or ``days``, only chunks from those outlets and/or publication
+        days are searched.
         """
         body: dict[str, Any] = {
             "query": list(vector),
@@ -153,7 +156,12 @@ class QdrantStore:
             "with_payload": ["chunk_id"],
             "params": {"exact": exact},
         }
-        if sources is not None:
-            body["filter"] = {"must": [{"key": "source", "match": {"any": list(sources)}}]}
+        must = [
+            {"key": key, "match": {"any": list(values)}}
+            for key, values in (("source", sources), ("day", days))
+            if values is not None
+        ]
+        if must:
+            body["filter"] = {"must": must}
         result = await self._request("POST", f"/collections/{name}/points/query", body)
         return [(p["payload"]["chunk_id"], float(p["score"])) for p in result["result"]["points"]]

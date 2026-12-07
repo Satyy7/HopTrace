@@ -1,0 +1,10 @@
+name = "dense-qwen3-outlet-date-quota"
+description = "dense-qwen3-outlet-quota, plus one ranking per publication day the question names (restricted to named outlets), interleaved first."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"

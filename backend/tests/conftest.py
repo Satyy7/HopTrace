@@ -191,8 +191,7 @@ class FakeQdrant:
             return self._ok({"count": len(collection["points"])})
         query = np.asarray(body["query"])
         points = collection["points"].items()
-        if "filter" in body:
-            (condition,) = body["filter"]["must"]
+        for condition in body.get("filter", {}).get("must", []):
             allowed = set(condition["match"]["any"])
             points = [(i, (v, p)) for i, (v, p) in points if p[condition["key"]] in allowed]
         scored = sorted(

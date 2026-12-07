@@ -4,7 +4,14 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import REPO_ROOT
-from app.eval.config import Generation, NoRetrieval, OracleRetrieval, RandomRetrieval, load_config
+from app.eval.config import (
+    DenseRetrieval,
+    Generation,
+    NoRetrieval,
+    OracleRetrieval,
+    RandomRetrieval,
+    load_config,
+)
 
 BASE = 'name = "x"\nchunkset = "chunks-0123456789ab"\n'
 
@@ -105,3 +112,10 @@ def test_optional_sections_do_not_change_existing_hashes() -> None:
 def test_committed_configs_parse() -> None:
     for path in sorted((REPO_ROOT / "configs").glob("*.toml")):
         assert load_config(path).name == path.stem
+
+
+def test_date_quota_needs_the_outlet_quota_not_the_filter() -> None:
+    assert DenseRetrieval(kind="dense", outlets="quota", dates="quota").dates == "quota"
+    assert DenseRetrieval(kind="dense", dates="quota").outlets is None
+    with pytest.raises(ValidationError, match="use it with outlets = 'quota'"):
+        DenseRetrieval(kind="dense", outlets="filter", dates="quota")

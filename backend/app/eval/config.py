@@ -38,11 +38,21 @@ class DenseRetrieval(_Strict):
     ``"filter"`` ranks chunks from the named outlets first, then the rest of the unfiltered
     ranking; ``"quota"`` interleaves one ranking per named outlet with the unfiltered one,
     so evidence from outlets the question does not name can still surface.
+
+    ``dates = "quota"`` adds, ahead of those, one ranking per publication day the question
+    names (restricted to the named outlets, if any), interleaved the same way.
     """
 
     kind: Literal["dense"]
     embedder: Literal["bge-base-en-v1.5", "qwen3-embedding-8b"] = "bge-base-en-v1.5"
     outlets: Literal["filter", "quota"] | None = None
+    dates: Literal["quota"] | None = None
+
+    @model_validator(mode="after")
+    def _quota_modes(self) -> "DenseRetrieval":
+        if self.dates is not None and self.outlets == "filter":
+            raise ValueError("dates = 'quota' interleaves rankings; use it with outlets = 'quota'")
+        return self
 
 
 class NoRetrieval(_Strict):

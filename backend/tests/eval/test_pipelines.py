@@ -102,7 +102,7 @@ def test_dense_pipeline_returns_nearest_chunks(toy_raw: Path, fake_qdrant, hash_
 
     async def scenario() -> tuple[str, ...] | None:
         async with QdrantStore("http://q.test", transport=httpx2.MockTransport(fake_qdrant)) as s:
-            await s.load(index, ["Wired"] * 6)
+            await s.load(index, [{"source": "Wired", "day": "2023-10-01"}] * 6)
             dense = DenseInputs(s, collection_name(index.index_id), {query.qid: vectors[4]})
             pipeline = build_pipeline(config, [], {}, dense=dense)
             assert await pipeline.planned_bodies([query]) == []
@@ -119,29 +119,53 @@ FILTERED = {
     ("Wired",): ["w1", "w2", "w3"],
     ("Fortune",): ["f1", "f2"],
     ("Wired", "Fortune"): ["f1", "w1", "w2"],
+    ("Wired", "Fortune", "2023-10-02"): ["f2"],
+    ("Wired", "Fortune", "2023-10-07"): ["w3", "w2"],
+    ("2023-10-07",): ["x1", "w3"],
 }
 
 
 class _StubStore:
-    """Fixed rankings per outlet filter; records the filters searched."""
+    """Fixed rankings per outlet and day filter; records the filters searched."""
 
     def __init__(self) -> None:
         self.filters: list[tuple[str, ...] | None] = []
 
-    async def search(self, name, vector, limit, *, sources=None) -> list[tuple[str, float]]:
-        key = None if sources is None else tuple(sources)
+    async def search(
+        self, name, vector, limit, *, sources=None, days=None
+    ) -> list[tuple[str, float]]:
+        key = None if sources is None and days is None else (*(sources or ()), *(days or ()))
         self.filters.append(key)
         ranking = UNFILTERED if key is None else FILTERED[key]
         return [(cid, 0.0) for cid in ranking[:limit]]
 
 
-def _outlet_run(toy_raw: Path, mode, question: str, depth: int) -> tuple[list, tuple]:
+def _outlet_run(
+    toy_raw: Path, mode, question: str, depth: int, *, dates: bool = False
+) -> tuple[list, tuple]:
     query = load_dataset(toy_raw).queries[0].model_copy(update={"query": question})
     store = _StubStore()
     dense = DenseInputs(store, "c", {query.qid: np.zeros(3)})  # type: ignore[arg-type]
     matcher = OutletMatcher(["Wired", "Fortune", "The Age"]) if mode else None
-    output = asyncio.run(DensePipeline(dense, depth, mode, matcher).run(query))
+    output = asyncio.run(DensePipeline(dense, depth, mode, matcher, dates=dates).run(query))
     return store.filters, output.chunk_ids
+
+
+def test_date_quota_puts_named_days_first(toy_raw: Path) -> None:
+    question = "Did Wired on October 7, 2023 and Fortune on 2023-10-02 agree?"
+    filters, ranked = _outlet_run(toy_raw, "quota", question, 8, dates=True)
+    assert filters == [
+        ("Wired", "Fortune", "2023-10-07"),
+        ("Wired", "Fortune", "2023-10-02"),
+        ("Wired",),
+        ("Fortune",),
+        None,
+    ]
+    assert ranked == ("w3", "f2", "w1", "f1", "u1", "w2", "u2", "u3")
+    # Days without named outlets: day rankings unrestricted by outlet, then unfiltered.
+    filters, ranked = _outlet_run(toy_raw, None, "What happened on October 7, 2023?", 3, dates=True)
+    assert filters == [("2023-10-07",), None]
+    assert ranked == ("x1", "u1", "w3")
 
 
 @pytest.mark.parametrize(
@@ -175,6 +199,8 @@ def test_outlet_mode_needs_matcher_and_articles(toy_raw: Path) -> None:
     dense = DenseInputs(_StubStore(), "c", {})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="outlet matcher"):
         DensePipeline(dense, 3, "quota")
+    with pytest.raises(ValueError, match="outlet quota"):
+        DensePipeline(dense, 3, "filter", OutletMatcher(["Wired"]), dates=True)
     config = RunConfig(
         name="dense-quota",
         chunkset="chunks-0123456789ab",

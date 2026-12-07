@@ -17,8 +17,12 @@ def _index(embedder, n: int, dim: int = 768) -> DenseIndex:
     return DenseIndex("idx-0123456789ab", Path("unused"), chunk_ids, vectors[:, :dim], {})
 
 
-def _sources(n: int) -> list[str]:
-    return ["Wired" if i % 2 else "Fortune" for i in range(n)]
+def _sources(n: int) -> list[dict[str, str]]:
+    """Odd rows are Wired, even rows Fortune; rows below 10 are from 2023-10-01."""
+    return [
+        {"source": "Wired" if i % 2 else "Fortune", "day": "2023-10-01" if i < 10 else "2023-10-02"}
+        for i in range(n)
+    ]
 
 
 def _store(fake) -> QdrantStore:
@@ -39,7 +43,11 @@ def test_load_creates_uploads_then_reuses(fake_qdrant, hash_embedder) -> None:
     collection = fake_qdrant.collections[NAME]
     assert (collection["size"], collection["distance"]) == (768, "Cosine")
     assert len(collection["points"]) == len(index.chunk_ids)
-    assert collection["points"][3][1] == {"chunk_id": "d-a:003", "source": "Wired"}
+    assert collection["points"][3][1] == {
+        "chunk_id": "d-a:003",
+        "source": "Wired",
+        "day": "2023-10-01",
+    }
     upserts = [r for r in fake_qdrant.requests if r[0] == "PUT" and r[1].endswith("/points")]
     assert len(upserts) == 2  # batched, and nothing re-uploaded on the second load
 
@@ -107,7 +115,7 @@ def test_unexpected_status_on_collection_lookup(hash_embedder) -> None:
 
     async def scenario() -> None:
         async with QdrantStore("http://q.test", transport=httpx2.MockTransport(broken)) as store:
-            await store.load(_index(hash_embedder, 1), ["Wired"])
+            await store.load(_index(hash_embedder, 1), _sources(1))
 
     with pytest.raises(QdrantError, match="HTTP 500"):
         asyncio.run(scenario())
@@ -140,10 +148,25 @@ def test_search_restricted_to_sources(fake_qdrant, hash_embedder) -> None:
     assert body["filter"] == {"must": [{"key": "source", "match": {"any": ["Wired"]}}]}
 
 
+def test_search_restricted_to_sources_and_days(fake_qdrant, hash_embedder) -> None:
+    index = _index(hash_embedder, 20)
+
+    async def scenario() -> list[tuple[str, float]]:
+        async with _store(fake_qdrant) as store:
+            await store.load(index, _sources(20))
+            vector = index.vectors[4].tolist()
+            return await store.search(NAME, vector, 20, sources=["Wired"], days=["2023-10-02"])
+
+    hits = asyncio.run(scenario())
+    assert sorted(cid for cid, _ in hits) == [f"d-a:{i:03d}" for i in range(11, 20, 2)]
+    _, _, body = fake_qdrant.requests[-1]
+    assert body["filter"]["must"][1] == {"key": "day", "match": {"any": ["2023-10-02"]}}
+
+
 def test_sources_must_cover_every_row(fake_qdrant, hash_embedder) -> None:
     async def scenario() -> None:
         async with _store(fake_qdrant) as store:
-            await store.load(_index(hash_embedder, 3), ["Wired"])
+            await store.load(_index(hash_embedder, 3), _sources(1))
 
-    with pytest.raises(QdrantError, match="1 sources for 3 indexed chunks"):
+    with pytest.raises(QdrantError, match="metadata for 1 chunks, 3 indexed"):
         asyncio.run(scenario())
