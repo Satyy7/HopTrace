@@ -300,7 +300,7 @@ def _data_validate(_: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
-def _data_chunk(_: argparse.Namespace) -> int:
+def _data_chunk(args: argparse.Namespace) -> int:
     settings = get_settings()
     if settings.models_dir is None:
         print("HOPTRACE_MODELS_DIR is not set (the chunker counts tokens with the local tokenizer)")
@@ -308,7 +308,7 @@ def _data_chunk(_: argparse.Namespace) -> int:
     raw_dir = _raw_dir(settings)
     file_sha256 = {f.name: download.sha256_file(raw_dir / f.name) for f in download.FILES}
     tok_path = tokenizer_file(settings.models_dir)
-    inputs = chunk_inputs(file_sha256, download.sha256_file(tok_path), MAX_TOKENS)
+    inputs = chunk_inputs(file_sha256, download.sha256_file(tok_path), args.max_tokens)
     set_id, path, built = build_chunkset(
         load_dataset(raw_dir), load_tokenizer(tok_path), settings.data_dir / "processed", inputs
     )
@@ -747,9 +747,18 @@ def build_parser() -> argparse.ArgumentParser:
     data_sub.add_parser(
         "validate", help="check integrity, print stats and samples, write a run artifact"
     ).set_defaults(func=_data_validate)
-    data_sub.add_parser(
+    chunk = data_sub.add_parser(
         "chunk", help="build the content-hashed chunk set and gold mapping (if missing)"
-    ).set_defaults(func=_data_chunk)
+    )
+    chunk.add_argument(
+        "--max-tokens",
+        type=int,
+        choices=range(32, 1025),
+        default=MAX_TOKENS,
+        metavar="N",
+        help=f"most tokens per chunk, 32 to 1024 (default {MAX_TOKENS})",
+    )
+    chunk.set_defaults(func=_data_chunk)
     data_sub.add_parser(
         "split", help="write the dev/test/smoke splits and hashes (or verify existing ones)"
     ).set_defaults(func=_data_split)

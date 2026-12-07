@@ -224,6 +224,12 @@ def test_data_chunk_builds_once_and_writes_artifacts(
     assert sorted(p["built"] for p in payloads) == [False, True]
     assert all(p["summary"]["facts"] == 7 for p in payloads)
     assert len({p["chunkset_id"] for p in payloads}) == 1
+    # Another chunk size is another chunk set; the default one is left as it was.
+    assert main(["data", "chunk", "--max-tokens", "32"]) == 0
+    assert " built at " in capsys.readouterr().out
+    assert len(list((data_dir / "processed").iterdir())) == 2
+    with pytest.raises(SystemExit):
+        main(["data", "chunk", "--max-tokens", "8"])
 
 
 def test_data_chunk_requires_models_dir(monkeypatch: pytest.MonkeyPatch) -> None:

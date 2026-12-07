@@ -1,0 +1,10 @@
+name = "dense-qwen3-outlet-date-quota-c512"
+description = "dense-qwen3-outlet-date-quota over sentence-packed chunks of at most 512 tokens (chunk-size ablation)."
+chunkset = "chunks-def28959864a"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"

@@ -1,0 +1,15 @@
+name = "rag-dense-qwen3-outlet-date-quota-c128"
+description = "RAG over dense-qwen3-outlet-date-quota-c128: chunks of at most 128 tokens, top 20 in the prompt (same context budget as 10 chunks of 256)."
+chunkset = "chunks-850da0b0ff0e"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"
+dates = "quota"
+
+[generation]
+prompt = "rag-v1"
+max_tokens = 64
+context_k = 20
