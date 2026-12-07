@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
+import numpy as np
 import pytest
 
 from app.data.chunking import Chunk
@@ -10,6 +11,7 @@ from app.data.multihop import load_dataset
 from app.eval.config import DenseRetrieval, Generation, NoRetrieval, OracleRetrieval, RunConfig
 from app.eval.pipelines import (
     DenseInputs,
+    DensePipeline,
     GeneratingPipeline,
     QueryOutput,
     build_pipeline,
@@ -21,7 +23,8 @@ from app.gateway.models import GENERATOR
 from app.gateway.tracing import Tracer
 from app.generation.prompts import CLOSED_BOOK_V1, RAG_V1
 from app.retrieval.index import DenseIndex
-from app.retrieval.qdrant import QdrantStore
+from app.retrieval.outlets import OutletMatcher
+from app.retrieval.qdrant import QdrantStore, collection_name
 
 OFF = Tracer(client=None, quota=None, project="test")
 
@@ -99,8 +102,8 @@ def test_dense_pipeline_returns_nearest_chunks(toy_raw: Path, fake_qdrant, hash_
 
     async def scenario() -> tuple[str, ...] | None:
         async with QdrantStore("http://q.test", transport=httpx2.MockTransport(fake_qdrant)) as s:
-            await s.load(index)
-            dense = DenseInputs(s, index.index_id, {query.qid: vectors[4]})
+            await s.load(index, ["Wired"] * 6)
+            dense = DenseInputs(s, collection_name(index.index_id), {query.qid: vectors[4]})
             pipeline = build_pipeline(config, [], {}, dense=dense)
             assert await pipeline.planned_bodies([query]) == []
             return (await pipeline.run(query)).chunk_ids
@@ -109,6 +112,78 @@ def test_dense_pipeline_returns_nearest_chunks(toy_raw: Path, fake_qdrant, hash_
     assert ranked is not None and len(ranked) == 3 and ranked[0] == "d-a:004"
     with pytest.raises(ValueError, match="pass the dense inputs"):
         build_pipeline(config, [], {})
+
+
+UNFILTERED = ["u1", "w1", "u2", "f1", "u3"]
+FILTERED = {
+    ("Wired",): ["w1", "w2", "w3"],
+    ("Fortune",): ["f1", "f2"],
+    ("Wired", "Fortune"): ["f1", "w1", "w2"],
+}
+
+
+class _StubStore:
+    """Fixed rankings per outlet filter; records the filters searched."""
+
+    def __init__(self) -> None:
+        self.filters: list[tuple[str, ...] | None] = []
+
+    async def search(self, name, vector, limit, *, sources=None) -> list[tuple[str, float]]:
+        key = None if sources is None else tuple(sources)
+        self.filters.append(key)
+        ranking = UNFILTERED if key is None else FILTERED[key]
+        return [(cid, 0.0) for cid in ranking[:limit]]
+
+
+def _outlet_run(toy_raw: Path, mode, question: str, depth: int) -> tuple[list, tuple]:
+    query = load_dataset(toy_raw).queries[0].model_copy(update={"query": question})
+    store = _StubStore()
+    dense = DenseInputs(store, "c", {query.qid: np.zeros(3)})  # type: ignore[arg-type]
+    matcher = OutletMatcher(["Wired", "Fortune", "The Age"]) if mode else None
+    output = asyncio.run(DensePipeline(dense, depth, mode, matcher).run(query))
+    return store.filters, output.chunk_ids
+
+
+@pytest.mark.parametrize(
+    ("mode", "question", "depth", "filters", "ranked"),
+    [
+        (None, "Did Wired and Fortune agree?", 4, [None], ("u1", "w1", "u2", "f1")),
+        ("filter", "Did anyone report it?", 4, [None], ("u1", "w1", "u2", "f1")),
+        # Named outlets' chunks first, then the unfiltered ranking (deduplicated) fills depth.
+        (
+            "filter",
+            "Did Wired and Fortune agree?",
+            5,
+            [("Wired", "Fortune"), None],
+            ("f1", "w1", "w2", "u1", "u2"),
+        ),
+        # One ranking per outlet plus the unfiltered one, interleaved round-robin.
+        (
+            "quota",
+            "Did Wired and Fortune agree?",
+            7,
+            [("Wired",), ("Fortune",), None],
+            ("w1", "f1", "u1", "w2", "f2", "w3", "u2"),
+        ),
+    ],
+)
+def test_outlet_modes(toy_raw: Path, mode, question, depth, filters, ranked) -> None:
+    assert _outlet_run(toy_raw, mode, question, depth) == (filters, ranked)
+
+
+def test_outlet_mode_needs_matcher_and_articles(toy_raw: Path) -> None:
+    dense = DenseInputs(_StubStore(), "c", {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="outlet matcher"):
+        DensePipeline(dense, 3, "quota")
+    config = RunConfig(
+        name="dense-quota",
+        chunkset="chunks-0123456789ab",
+        retrieval=DenseRetrieval(kind="dense", outlets="quota"),
+    )
+    with pytest.raises(ValueError, match="pass the articles"):
+        build_pipeline(config, [], {}, dense=dense)
+    articles = {a.doc_id: a for a in load_dataset(toy_raw).articles}
+    assert isinstance(build_pipeline(config, [], {}, dense=dense, articles=articles), DensePipeline)
 
 
 class _CountingOracle:

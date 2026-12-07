@@ -1,0 +1,14 @@
+name = "rag-dense-bge-outlet-quota"
+description = "RAG over dense-bge-outlet-quota retrieval (top 50); the top 10 chunks, labelled with source, time and title, go to the generator."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "bge-base-en-v1.5"
+outlets = "quota"
+
+[generation]
+prompt = "rag-v1"
+max_tokens = 64
+context_k = 10

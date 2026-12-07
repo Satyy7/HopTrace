@@ -7,7 +7,7 @@ import ssl
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,7 +28,7 @@ from app.data.chunkset import (
     load_chunks,
 )
 from app.data.download import ChecksumError
-from app.data.multihop import Query, load_dataset, validate
+from app.data.multihop import Article, Query, load_dataset, validate
 from app.data.splits import (
     LockedSplitError,
     Split,
@@ -68,9 +68,16 @@ from app.gateway.tracing import build_tracer
 from app.generation.prompts import get_prompt
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 from app.retrieval.bench import run_benchmark, write_artifact
-from app.retrieval.index import IndexNotFoundError, build_index, index_id, index_inputs, load_index
+from app.retrieval.index import (
+    DenseIndex,
+    IndexNotFoundError,
+    build_index,
+    index_id,
+    index_inputs,
+    load_index,
+)
 from app.retrieval.local import EMBEDDER_DIM, EMBEDDER_NAME, LocalEmbedder, LocalReranker
-from app.retrieval.qdrant import QdrantError, QdrantStore
+from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
 
 Status = Literal["OK", "WARN", "FAIL"]
 
@@ -373,16 +380,29 @@ def _index_inputs(settings: Settings, config: RunConfig) -> dict[str, Any]:
     return index_inputs(config.chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM)
 
 
+def _sources(
+    index: DenseIndex, chunks: Sequence[Chunk], articles: Mapping[str, Article]
+) -> list[str]:
+    doc_of = {c.chunk_id: c.doc_id for c in chunks}
+    return [articles[doc_of[cid]].source for cid in index.chunk_ids]
+
+
 async def _dense_inputs(
-    store: QdrantStore, settings: Settings, config: RunConfig, inputs: RunInputs
+    store: QdrantStore,
+    settings: Settings,
+    config: RunConfig,
+    inputs: RunInputs,
+    chunks: Sequence[Chunk],
 ) -> tuple[DenseInputs, dict[str, Any]]:
     index = load_index(settings.data_dir / "indexes", index_id(_index_inputs(settings, config)))
-    await store.load(index)
+    await store.load(index, _sources(index, chunks, inputs.articles))
     embedder = LocalEmbedder(_models_dir(settings))
     vectors = embedder.embed_queries([q.query for q in inputs.queries])
     qids = [q.qid for q in inputs.queries]
-    dense = DenseInputs(store, index.index_id, dict(zip(qids, vectors, strict=True)))
-    return dense, {"id": index.index_id, **index.manifest["inputs"], "exact_search": True}
+    collection = collection_name(index.index_id)
+    dense = DenseInputs(store, collection, dict(zip(qids, vectors, strict=True)))
+    manifest = {"id": index.index_id, **index.manifest["inputs"], "collection": collection}
+    return dense, manifest | {"exact_search": True}
 
 
 async def _run_eval(
@@ -401,7 +421,7 @@ async def _run_eval(
         dense = gateway = tracer = None
         if isinstance(config.retrieval, DenseRetrieval):
             store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
-            dense, extra["index"] = await _dense_inputs(store, settings, config, inputs)
+            dense, extra["index"] = await _dense_inputs(store, settings, config, inputs, chunks)
         if generation is not None:
             tracer = build_tracer(settings)
             stack.callback(tracer.close)
@@ -457,14 +477,16 @@ def _index(args: argparse.Namespace) -> int:
 
     idx, path, built = build_index(chunks, embedder, root, inputs, progress)
     index = load_index(root, idx)
+    articles = {a.doc_id: a for a in load_dataset(_raw_dir(settings)).articles}
 
     async def load() -> bool:
         async with QdrantStore(settings.qdrant_url) as store:
-            return await store.load(index)
+            return await store.load(index, _sources(index, chunks, articles))
 
     uploaded = asyncio.run(load())
     print(f"{idx}: {'built' if built else 'already built'} at {path}")
-    print(f"  Qdrant collection {idx}: {'loaded' if uploaded else 'already loaded'}")
+    collection = collection_name(idx)
+    print(f"  Qdrant collection {collection}: {'loaded' if uploaded else 'already loaded'}")
     payload = {"index": index.manifest, "built": built, "qdrant_loaded": uploaded}
     run_id, artifact = write_run_artifact(settings.runs_dir, "index", "index", payload)
     print(f"run_id {run_id} -> {artifact}")

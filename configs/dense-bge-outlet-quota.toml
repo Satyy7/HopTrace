@@ -1,0 +1,9 @@
+name = "dense-bge-outlet-quota"
+description = "dense-bge, but one ranking per named news outlet and the unfiltered ranking are interleaved round-robin."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "bge-base-en-v1.5"
+outlets = "quota"

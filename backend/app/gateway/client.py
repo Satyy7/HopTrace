@@ -10,7 +10,7 @@ from typing import Any, Literal
 import httpx2
 import truststore
 from langsmith.run_helpers import trace
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
 
 from app.config import Settings
 from app.gateway.budget import BudgetGuard, Category
@@ -23,6 +23,10 @@ _CHAT_SDK_KEYS = frozenset(
     {"model", "messages", "max_tokens", "temperature", "seed", "response_format"}
 )
 _EMBED_SDK_KEYS = frozenset({"model", "input", "encoding_format"})
+_NO_CREDITS = (
+    "OpenRouter refused the call for lack of credits (HTTP 402): add credits to the account "
+    "behind OPENROUTER_API_KEY, then rerun; responses already cached cost nothing"
+)
 
 
 class GatewayError(RuntimeError):
@@ -35,6 +39,10 @@ class ProviderMismatchError(GatewayError):
 
 class ReasoningNotDisabledError(GatewayError):
     """Reasoning tokens were billed although reasoning was disabled."""
+
+
+class OutOfCreditsError(RuntimeError):
+    """OpenRouter refused a call for lack of account credits (HTTP 402)."""
 
 
 class RunApprovalRequiredError(RuntimeError):
@@ -96,6 +104,7 @@ class Gateway:
         self._guard, self._prices, self._run_id = guard, prices, run_id
         self._semaphore = asyncio.Semaphore(concurrency)
         self._reserved = dict.fromkeys(Category, 0.0)
+        self._out_of_credits = False
 
     def bind_run(self, run_id: str) -> None:
         """Tag later ledger entries with ``run_id``; runs are created after pre-flight."""
@@ -174,6 +183,8 @@ class Gateway:
             self._record(category, kind, body, key, cached, 0.0, "cache", None)
             return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
 
+        if self._out_of_credits:  # it cannot recover mid-run: fail without sending
+            raise OutOfCreditsError(_NO_CREDITS)
         estimate = estimate_cost(body, self._prices.price(body["model"]))
         spent = self._ledger.spent_by_category()
         # Count calls already in flight, so concurrent calls cannot jointly overshoot a cap.
@@ -184,6 +195,11 @@ class Gateway:
                 start = time.perf_counter()
                 response = await self._send(kind, body)
                 latency_ms = (time.perf_counter() - start) * 1000
+        except APIStatusError as exc:
+            if exc.status_code != 402:
+                raise
+            self._out_of_credits = True
+            raise OutOfCreditsError(_NO_CREDITS) from exc
         finally:
             self._reserved[category] -= estimate
 

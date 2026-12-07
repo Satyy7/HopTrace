@@ -190,8 +190,13 @@ class FakeQdrant:
         if rest == ["points", "count"]:
             return self._ok({"count": len(collection["points"])})
         query = np.asarray(body["query"])
+        points = collection["points"].items()
+        if "filter" in body:
+            (condition,) = body["filter"]["must"]
+            allowed = set(condition["match"]["any"])
+            points = [(i, (v, p)) for i, (v, p) in points if p[condition["key"]] in allowed]
         scored = sorted(
-            ((float(np.dot(query, v)), i, p) for i, (v, p) in collection["points"].items()),
+            ((float(np.dot(query, v)), i, p) for i, (v, p) in points),
             key=lambda x: (-x[0], x[1]),
         )[: body["limit"]]
         return self._ok({"points": [{"id": i, "score": s, "payload": p} for s, i, p in scored]})

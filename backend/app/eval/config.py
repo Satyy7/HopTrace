@@ -29,10 +29,17 @@ class RandomRetrieval(_Strict):
 
 
 class DenseRetrieval(_Strict):
-    """Embeds the query and returns the nearest chunks from the content-hashed index."""
+    """Embeds the query and returns the nearest chunks from the content-hashed index.
+
+    ``outlets`` uses the news outlets a question names (queries without one are unchanged):
+    ``"filter"`` ranks chunks from the named outlets first, then the rest of the unfiltered
+    ranking; ``"quota"`` interleaves one ranking per named outlet with the unfiltered one,
+    so evidence from outlets the question does not name can still surface.
+    """
 
     kind: Literal["dense"]
     embedder: Literal["bge-base-en-v1.5"] = "bge-base-en-v1.5"
+    outlets: Literal["filter", "quota"] | None = None
 
 
 class NoRetrieval(_Strict):

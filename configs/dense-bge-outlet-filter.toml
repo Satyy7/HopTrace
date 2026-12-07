@@ -1,0 +1,9 @@
+name = "dense-bge-outlet-filter"
+description = "dense-bge, but chunks from the news outlets a question names are ranked first; the unfiltered ranking fills the rest."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "bge-base-en-v1.5"
+outlets = "filter"

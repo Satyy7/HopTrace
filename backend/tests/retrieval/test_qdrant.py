@@ -6,13 +6,19 @@ import numpy as np
 import pytest
 
 from app.retrieval.index import DenseIndex
-from app.retrieval.qdrant import UPSERT_BATCH, QdrantError, QdrantStore
+from app.retrieval.qdrant import UPSERT_BATCH, QdrantError, QdrantStore, collection_name
+
+NAME = collection_name("idx-0123456789ab")
 
 
 def _index(embedder, n: int, dim: int = 768) -> DenseIndex:
     chunk_ids = [f"d-a:{i:03d}" for i in range(n)]
     vectors = embedder.embed_documents([f"text {i}" for i in range(n)])
     return DenseIndex("idx-0123456789ab", Path("unused"), chunk_ids, vectors[:, :dim], {})
+
+
+def _sources(n: int) -> list[str]:
+    return ["Wired" if i % 2 else "Fortune" for i in range(n)]
 
 
 def _store(fake) -> QdrantStore:
@@ -24,38 +30,40 @@ def test_load_creates_uploads_then_reuses(fake_qdrant, hash_embedder) -> None:
 
     async def scenario() -> tuple[bool, bool]:
         async with _store(fake_qdrant) as store:
-            return await store.load(index), await store.load(index)
+            return await store.load(index, _sources(len(index.chunk_ids))), await store.load(
+                index, _sources(len(index.chunk_ids))
+            )
 
     first, second = asyncio.run(scenario())
     assert (first, second) == (True, False)
-    collection = fake_qdrant.collections[index.index_id]
+    collection = fake_qdrant.collections[NAME]
     assert (collection["size"], collection["distance"]) == (768, "Cosine")
     assert len(collection["points"]) == len(index.chunk_ids)
-    assert collection["points"][3][1] == {"chunk_id": "d-a:003"}
+    assert collection["points"][3][1] == {"chunk_id": "d-a:003", "source": "Wired"}
     upserts = [r for r in fake_qdrant.requests if r[0] == "PUT" and r[1].endswith("/points")]
     assert len(upserts) == 2  # batched, and nothing re-uploaded on the second load
 
 
 def test_interrupted_load_is_completed(fake_qdrant, hash_embedder) -> None:
     index = _index(hash_embedder, 10)
-    fake_qdrant.collections[index.index_id] = {"size": 768, "distance": "Cosine", "points": {}}
-    fake_qdrant.collections[index.index_id]["points"][0] = ([0.0] * 768, {"chunk_id": "d-a:000"})
+    fake_qdrant.collections[NAME] = {"size": 768, "distance": "Cosine", "points": {}}
+    fake_qdrant.collections[NAME]["points"][0] = ([0.0] * 768, {"chunk_id": "d-a:000"})
 
     async def scenario() -> bool:
         async with _store(fake_qdrant) as store:
-            return await store.load(index)
+            return await store.load(index, _sources(len(index.chunk_ids)))
 
     assert asyncio.run(scenario()) is True
-    assert len(fake_qdrant.collections[index.index_id]["points"]) == 10
+    assert len(fake_qdrant.collections[NAME]["points"]) == 10
 
 
 def test_collection_with_other_vectors_is_refused(fake_qdrant, hash_embedder) -> None:
     index = _index(hash_embedder, 3)
-    fake_qdrant.collections[index.index_id] = {"size": 1024, "distance": "Cosine", "points": {}}
+    fake_qdrant.collections[NAME] = {"size": 1024, "distance": "Cosine", "points": {}}
 
     async def scenario() -> None:
         async with _store(fake_qdrant) as store:
-            await store.load(index)
+            await store.load(index, _sources(len(index.chunk_ids)))
 
     with pytest.raises(QdrantError, match="not the index's"):
         asyncio.run(scenario())
@@ -66,8 +74,8 @@ def test_search_is_exact_and_best_first(fake_qdrant, hash_embedder) -> None:
 
     async def scenario() -> list[tuple[str, float]]:
         async with _store(fake_qdrant) as store:
-            await store.load(index)
-            return await store.search(index.index_id, index.vectors[7].tolist(), 5)
+            await store.load(index, _sources(len(index.chunk_ids)))
+            return await store.search(NAME, index.vectors[7].tolist(), 5)
 
     hits = asyncio.run(scenario())
     assert hits[0][0] == "d-a:007" and hits[0][1] == pytest.approx(1.0, abs=1e-5)
@@ -99,7 +107,7 @@ def test_unexpected_status_on_collection_lookup(hash_embedder) -> None:
 
     async def scenario() -> None:
         async with QdrantStore("http://q.test", transport=httpx2.MockTransport(broken)) as store:
-            await store.load(_index(hash_embedder, 1))
+            await store.load(_index(hash_embedder, 1), ["Wired"])
 
     with pytest.raises(QdrantError, match="HTTP 500"):
         asyncio.run(scenario())
@@ -108,11 +116,34 @@ def test_unexpected_status_on_collection_lookup(hash_embedder) -> None:
 def test_collection_with_stray_points_fails_verification(fake_qdrant, hash_embedder) -> None:
     index = _index(hash_embedder, 3)
     stray = {999: ([0.0] * 768, {"chunk_id": "d-z:000"})}
-    fake_qdrant.collections[index.index_id] = {"size": 768, "distance": "Cosine", "points": stray}
+    fake_qdrant.collections[NAME] = {"size": 768, "distance": "Cosine", "points": stray}
 
     async def scenario() -> None:
         async with _store(fake_qdrant) as store:
-            await store.load(index)
+            await store.load(index, _sources(len(index.chunk_ids)))
 
     with pytest.raises(QdrantError, match="holds 4 points, expected 3"):
+        asyncio.run(scenario())
+
+
+def test_search_restricted_to_sources(fake_qdrant, hash_embedder) -> None:
+    index = _index(hash_embedder, 20)
+
+    async def scenario() -> list[tuple[str, float]]:
+        async with _store(fake_qdrant) as store:
+            await store.load(index, _sources(20))
+            return await store.search(NAME, index.vectors[4].tolist(), 5, sources=["Wired"])
+
+    hits = asyncio.run(scenario())
+    assert len(hits) == 5 and all(int(cid[-3:]) % 2 for cid, _ in hits)  # odd rows are Wired
+    _, _, body = fake_qdrant.requests[-1]
+    assert body["filter"] == {"must": [{"key": "source", "match": {"any": ["Wired"]}}]}
+
+
+def test_sources_must_cover_every_row(fake_qdrant, hash_embedder) -> None:
+    async def scenario() -> None:
+        async with _store(fake_qdrant) as store:
+            await store.load(_index(hash_embedder, 3), ["Wired"])
+
+    with pytest.raises(QdrantError, match="1 sources for 3 indexed chunks"):
         asyncio.run(scenario())

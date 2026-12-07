@@ -13,6 +13,7 @@ from app.gateway.budget import CAPS_USD, BudgetGuard, Category, CategoryCapError
 from app.gateway.cache import ResponseCache
 from app.gateway.client import (
     Gateway,
+    OutOfCreditsError,
     ProviderMismatchError,
     ReasoningNotDisabledError,
     RunApprovalRequiredError,
@@ -215,6 +216,30 @@ def test_rate_limit_is_retried(stores: tuple[ResponseCache, Ledger]) -> None:
     result = asyncio.run(make_gateway(fake, stores).chat(Category.DEBUG, BODY))
     assert result.text == "Paris"
     assert len(fake.requests) == 2
+
+
+def test_out_of_credits_stops_sending_but_cache_still_serves(
+    stores: tuple[ResponseCache, Ledger],
+) -> None:
+    def respond(body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        if body["messages"][0]["content"] == "Capital of France?":
+            return 200, chat_response(), {}
+        return 402, {"error": {"code": 402, "message": "Insufficient credits"}}, {}
+
+    fake = FakeOpenRouter(respond)
+    gw = make_gateway(fake, stores)
+    other = chat_body(GENERATOR, [{"role": "user", "content": "Capital of Peru?"}], max_tokens=8)
+    third = chat_body(GENERATOR, [{"role": "user", "content": "Capital of Chile?"}], max_tokens=8)
+
+    async def scenario() -> None:
+        await gw.chat(Category.DEBUG, BODY)  # cached from here on
+        for body in (other, third):
+            with pytest.raises(OutOfCreditsError, match="add credits"):
+                await gw.chat(Category.DEBUG, body)
+        assert (await gw.chat(Category.DEBUG, BODY)).cache_hit
+
+    asyncio.run(scenario())
+    assert len(fake.requests) == 2  # the third question was never sent
 
 
 def test_preflight_counts_cached_calls_as_free(stores: tuple[ResponseCache, Ledger]) -> None:

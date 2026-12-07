@@ -97,6 +97,9 @@ def test_optional_sections_do_not_change_existing_hashes() -> None:
     oracle = load_config(REPO_ROOT / "configs" / "oracle.toml")
     assert "generation" not in oracle.canonical()
     assert oracle.sha256().startswith("b7f0682abfa0")
+    dense = load_config(REPO_ROOT / "configs" / "dense-bge.toml")
+    assert "outlets" not in dense.canonical()["retrieval"]
+    assert dense.sha256().startswith("ea7de21d147d")
 
 
 def test_committed_configs_parse() -> None:
