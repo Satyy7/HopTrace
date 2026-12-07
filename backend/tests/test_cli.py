@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 
 from app.cli import _diff_line, main, run_checks
 from app.config import REPO_ROOT, Settings
+from app.data.multihop import load_dataset
 from app.data.splits import make_splits
 from app.gateway.budget import BudgetGuard
 from app.gateway.cache import ResponseCache
@@ -589,6 +590,21 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     assert manifest["index"]["embedder"] == "qwen/qwen3-embedding-8b"
     assert manifest["index"]["dim"] == 4096
     assert manifest["query_embeddings"]["preflight"]["calls"] == 1
+
+    # A headed config is a different index: its chunks are embedded with the article header.
+    headed = tmp_path / "dense-qwen3-headers.toml"
+    headed.write_text(
+        config.read_text("utf-8").replace('"dense-qwen3"', '"dense-qwen3-headers"')
+        + 'headers = "outlet-day-title"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["index", str(headed)]) == 0
+    assert ": built at" in capsys.readouterr().out
+    article = load_dataset(toy_raw).articles[0]
+    first = openrouter_api.sent[-1]["input"][0]
+    assert first.startswith(f"{article.source} | ") and f" | {article.title}\n" in first
+    assert len({p.name for p in (data_dir / "indexes").iterdir()}) == 2
 
 
 def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(

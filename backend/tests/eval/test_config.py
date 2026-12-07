@@ -166,3 +166,15 @@ def test_bm25_and_hybrid_sections(tmp_path: Path) -> None:
     }
     with pytest.raises(ValidationError):
         Hybrid(bm25=BM25(b=1.5))
+
+
+def test_headers_and_article_cap_are_optional_retrieval_fields() -> None:
+    plain = DenseRetrieval(kind="dense")
+    assert "headers" not in plain.model_dump(exclude_none=True)
+    assert "max_per_article" not in plain.model_dump(exclude_none=True)
+    tuned = DenseRetrieval(kind="dense", headers="outlet-day-title", max_per_article=2)
+    assert tuned.model_dump(exclude_none=True)["headers"] == "outlet-day-title"
+    with pytest.raises(ValidationError):
+        DenseRetrieval(kind="dense", max_per_article=0)
+    with pytest.raises(ValidationError):
+        DenseRetrieval(kind="dense", headers="title-only")

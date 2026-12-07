@@ -50,6 +50,17 @@ def test_builds_once_then_reuses(tmp_path: Path, hash_embedder) -> None:
     assert not list(tmp_path.glob(".*.tmp"))
 
 
+def test_builds_from_given_texts_under_their_own_id(tmp_path: Path, hash_embedder) -> None:
+    chunks = _chunks(2)
+    headed = index_inputs("chunks-0123456789ab", "BAAI/bge-base-en-v1.5", "rev1", 768, "headed")
+    assert index_id(headed) != index_id(INPUTS) and INPUTS["passage_text"] == "chunk text as-is"
+    idx, _, built = build_index(chunks, hash_embedder, tmp_path, headed, texts=["h0", "h1"])
+    assert built
+    np.testing.assert_allclose(load_index(tmp_path, idx).vectors[1], hash_embedder._vector("h1"))
+    with pytest.raises(IndexBuildError, match="1 texts for 2 chunks"):
+        build_index(chunks, hash_embedder, tmp_path, INPUTS, texts=["only one"])
+
+
 class _Bad:
     def __init__(self, vectors: np.ndarray) -> None:
         self.vectors = vectors

@@ -29,8 +29,10 @@ from app.gateway.models import GENERATOR, RERANKERS, chat_body, rerank_body
 from app.gateway.tracing import Tracer
 from app.generation.prompts import Excerpt, Prompt, get_prompt
 from app.retrieval.dates import find_days
+from app.retrieval.diversity import cap_per_article
 from app.retrieval.lexical import BM25Index, reciprocal_rank_fusion
 from app.retrieval.outlets import OutletMatcher
+from app.retrieval.passages import Headers, passage_texts, with_header
 from app.retrieval.qdrant import QdrantStore
 
 _PLAN_CONCURRENCY = 16  # retrievals in flight while planning a paid run
@@ -132,7 +134,8 @@ class DensePipeline(_Free):
     outlets (found by ``outlets``) or publication days also search those outlets' or days'
     chunks; every ranking is still ``depth`` long. With a ``lexical`` index, every vector
     search is fused with a BM25 search under the same restriction (RRF with ``rrf_k``, the
-    BM25 ranking weighted by ``bm25_weight``).
+    BM25 ranking weighted by ``bm25_weight``). With ``max_per_article``, each article's
+    chunks beyond that many move behind the others (``cap_per_article``).
     """
 
     def __init__(
@@ -146,6 +149,7 @@ class DensePipeline(_Free):
         lexical: BM25Index | None = None,
         rrf_k: int = 60,
         bm25_weight: float = 1.0,
+        max_per_article: int | None = None,
     ) -> None:
         """Search ``dense.collection`` with the precomputed query vectors."""
         if (mode is None) != (outlets is None):
@@ -155,6 +159,7 @@ class DensePipeline(_Free):
         self._dense, self._depth = dense, depth
         self._mode, self._outlets, self._dates = mode, outlets, dates
         self._lexical, self._rrf_k, self._bm25_weight = lexical, rrf_k, bm25_weight
+        self._max_per_article = max_per_article
 
     async def _search(
         self,
@@ -175,10 +180,16 @@ class DensePipeline(_Free):
 
     async def run(self, query: Query) -> QueryOutput:
         """Return the nearest chunk IDs, best first."""
+        ranking = await self._rank(query)
+        if self._max_per_article is not None:
+            ranking = cap_per_article(ranking, self._max_per_article)
+        return QueryOutput(ranking, None)
+
+    async def _rank(self, query: Query) -> tuple[str, ...]:
         named = self._outlets.find(query.query) if self._outlets is not None else ()
         days = find_days(query.query) if self._dates else ()
         if not named and not days:
-            return QueryOutput(tuple(await self._search(query)), None)
+            return tuple(await self._search(query))
         ranked: Iterable[str]
         if self._mode == "filter":
             searches = [self._search(query, named), self._search(query)]
@@ -188,7 +199,7 @@ class DensePipeline(_Free):
             searches += [self._search(query, [o]) for o in named] + [self._search(query)]
             rounds = zip_longest(*await asyncio.gather(*searches))
             ranked = (cid for cid in chain.from_iterable(rounds) if cid is not None)
-        return QueryOutput(tuple(dict.fromkeys(ranked))[: self._depth], None)
+        return tuple(dict.fromkeys(ranked))[: self._depth]
 
 
 def rerank_document(excerpt: Excerpt) -> str:
@@ -197,8 +208,7 @@ def rerank_document(excerpt: Excerpt) -> str:
     Questions name outlets, dates and stories, so the reranker gets the same metadata the
     generator sees in its excerpts.
     """
-    day = excerpt.published_at.astimezone(UTC).date().isoformat()
-    return f"{excerpt.source} | {day} | {excerpt.title}\n{excerpt.text}"
+    return with_header(excerpt.source, excerpt.published_at, excerpt.title, excerpt.text)
 
 
 class RerankPipeline:
@@ -360,12 +370,17 @@ def chunk_metadata(
     }
 
 
-def bm25_index(chunks: Sequence[Chunk], articles: Mapping[str, Article], params: BM25) -> BM25Index:
-    """Build a BM25 index over the chunks' text, restrictable by outlet and day."""
+def bm25_index(
+    chunks: Sequence[Chunk],
+    articles: Mapping[str, Article],
+    params: BM25,
+    headers: Headers | None = None,
+) -> BM25Index:
+    """Build a BM25 index over the chunks' passage text, restrictable by outlet and day."""
     metadata = chunk_metadata(chunks, articles)
     return BM25Index(
         [c.chunk_id for c in chunks],
-        [c.text for c in chunks],
+        passage_texts(chunks, articles, headers),
         [metadata[c.chunk_id] for c in chunks],
         k1=params.k1,
         b=params.b,
@@ -388,7 +403,9 @@ def _retriever(
             if articles is None:
                 raise ValueError(f"{config.name} searches by keyword: pass the articles")
             return LexicalPipeline(bm25_index(chunks, articles, params), config.retrieval_depth)
-        case DenseRetrieval(outlets=mode, dates=dates, hybrid=hybrid):
+        case DenseRetrieval(
+            outlets=mode, dates=dates, hybrid=hybrid, headers=headers, max_per_article=cap
+        ):
             if dense is None:
                 raise ValueError(f"{config.name} retrieves densely: pass the dense inputs")
             if (mode is not None or hybrid is not None) and articles is None:
@@ -397,7 +414,7 @@ def _retriever(
             if mode is not None:
                 matcher = OutletMatcher(a.source for a in articles.values())
             if hybrid is not None:
-                lexical = bm25_index(chunks, articles, hybrid.bm25)
+                lexical = bm25_index(chunks, articles, hybrid.bm25, headers)
             return DensePipeline(
                 dense,
                 config.retrieval_depth,
@@ -407,6 +424,7 @@ def _retriever(
                 lexical=lexical,
                 rrf_k=hybrid.rrf_k if hybrid is not None else 60,
                 bm25_weight=hybrid.bm25_weight if hybrid is not None else 1.0,
+                max_per_article=cap,
             )
         case NoRetrieval():
             return None

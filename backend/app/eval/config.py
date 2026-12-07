@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.generation.prompts import PROMPTS, get_prompt
+from app.retrieval.passages import Headers
 
 
 class _Strict(BaseModel):
@@ -70,6 +71,13 @@ class DenseRetrieval(_Strict):
     names (restricted to the named outlets, if any), interleaved the same way.
 
     ``hybrid`` fuses every vector search with a BM25 search (see ``Hybrid``).
+
+    ``headers = "outlet-day-title"`` indexes each chunk with its article's outlet, UTC
+    publication day and title prefixed (embeddings and BM25 alike); unset, the chunk text
+    as-is.
+
+    ``max_per_article`` keeps at most that many chunks of one article ahead of other
+    articles' chunks; the rest move behind them (nothing is dropped).
     """
 
     kind: Literal["dense"]
@@ -77,6 +85,8 @@ class DenseRetrieval(_Strict):
     outlets: Literal["filter", "quota"] | None = None
     dates: Literal["quota"] | None = None
     hybrid: Hybrid | None = None
+    headers: Headers | None = None
+    max_per_article: int | None = Field(default=None, ge=1, le=10)
 
     @model_validator(mode="after")
     def _quota_modes(self) -> "DenseRetrieval":

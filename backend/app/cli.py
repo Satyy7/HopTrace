@@ -86,6 +86,7 @@ from app.retrieval.index import (
     save_index,
 )
 from app.retrieval.local import EMBEDDER_DIM, EMBEDDER_NAME, LocalEmbedder, LocalReranker
+from app.retrieval.passages import passage_description, passage_texts
 from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
 from app.retrieval.remote import QWEN3_DIM, QWEN3_NAME, QWEN3_REVISION, GatewayEmbedder
 
@@ -384,10 +385,11 @@ def _models_dir(settings: Settings) -> Path:
 
 
 def _index_inputs(settings: Settings, chunkset: str, retrieval: DenseRetrieval) -> dict[str, Any]:
+    passage = passage_description(retrieval.headers)
     if retrieval.embedder == QWEN3_NAME:
-        return index_inputs(chunkset, EMBEDDER.model, QWEN3_REVISION, QWEN3_DIM)
+        return index_inputs(chunkset, EMBEDDER.model, QWEN3_REVISION, QWEN3_DIM, passage)
     revision = resolve_snapshot(_models_dir(settings), LOCAL_EMBEDDER).name
-    return index_inputs(chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM)
+    return index_inputs(chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM, passage)
 
 
 def _print_preflight(what: str, report: PreflightReport) -> None:
@@ -524,13 +526,13 @@ async def _embed_with_api(
     args: argparse.Namespace,
     settings: Settings,
     chunks: Sequence[Chunk],
+    texts: Sequence[str],
     root: Path,
     inputs: dict[str, Any],
 ) -> bool:
-    """Embed the chunk set through the gateway and save it; False on a dry run."""
+    """Embed ``texts`` (one per chunk) through the gateway and save them; False on a dry run."""
     async with build_gateway(settings) as gateway:
         embedder = GatewayEmbedder(gateway)
-        texts = [c.text for c in chunks]
         report = gateway.preflight(
             Category.EMBEDDINGS, embedder.document_bodies(texts), approved_usd=args.approve_usd
         )
@@ -553,13 +555,15 @@ def _index(args: argparse.Namespace) -> int:
         return 2
     chunks = load_chunks(chunkset_dir(settings.data_dir / "processed", config.chunkset))
     inputs = _index_inputs(settings, config.chunkset, retrieval)
+    articles = {a.doc_id: a for a in load_dataset(_raw_dir(settings)).articles}
+    texts = passage_texts(chunks, articles, retrieval.headers)
     root = settings.data_dir / "indexes"
     target = index_id(inputs)
     if retrieval.embedder == QWEN3_NAME:
         built = False
         if not index_exists(root, inputs):
             print(f"embedding {len(chunks)} chunks into {target} ({EMBEDDER.model}, paid)")
-            if not asyncio.run(_embed_with_api(args, settings, chunks, root, inputs)):
+            if not asyncio.run(_embed_with_api(args, settings, chunks, texts, root, inputs)):
                 return 0
             built = True
         idx, path = target, root / target
@@ -574,9 +578,8 @@ def _index(args: argparse.Namespace) -> int:
         def progress(done: int, total: int) -> None:
             print(f"  {done}/{total} chunks", flush=True)
 
-        idx, path, built = build_index(chunks, embedder, root, inputs, progress)
+        idx, path, built = build_index(chunks, embedder, root, inputs, progress, texts)
     index = load_index(root, idx)
-    articles = {a.doc_id: a for a in load_dataset(_raw_dir(settings)).articles}
 
     async def load() -> bool:
         async with QdrantStore(settings.qdrant_url) as store:

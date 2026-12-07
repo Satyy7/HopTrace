@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from app.data.chunking import Chunk
+from app.retrieval.passages import PLAIN
 
 INDEX_VERSION = 1
 EMBED_BATCH = 256  # texts per progress update; the model batches internally
@@ -58,14 +59,16 @@ class DenseIndex:
         return int(self.vectors.shape[1])
 
 
-def index_inputs(chunkset: str, embedder: str, model_revision: str, dim: int) -> dict[str, Any]:
-    """Everything that determines an index's vectors."""
+def index_inputs(
+    chunkset: str, embedder: str, model_revision: str, dim: int, passage_text: str = PLAIN
+) -> dict[str, Any]:
+    """Everything that determines an index's vectors (``passage_text`` says what was embedded)."""
     return {
         "chunkset": chunkset,
         "embedder": embedder,
         "model_revision": model_revision,
         "dim": dim,
-        "passage_text": "chunk text as-is",
+        "passage_text": passage_text,
         "index_version": INDEX_VERSION,
     }
 
@@ -77,17 +80,17 @@ def index_id(inputs: dict[str, Any]) -> str:
 
 
 def _embed(
-    chunks: Sequence[Chunk],
+    texts: Sequence[str],
     embedder: Embedder,
     dim: int,
     progress: Callable[[int, int], None] | None,
 ) -> np.ndarray:
     parts = []
-    for start in range(0, len(chunks), EMBED_BATCH):
-        batch = [c.text for c in chunks[start : start + EMBED_BATCH]]
+    for start in range(0, len(texts), EMBED_BATCH):
+        batch = list(texts[start : start + EMBED_BATCH])
         parts.append(np.asarray(embedder.embed_documents(batch), dtype=np.float32))
         if progress is not None:
-            progress(min(start + EMBED_BATCH, len(chunks)), len(chunks))
+            progress(min(start + EMBED_BATCH, len(texts)), len(texts))
     return np.concatenate(parts) if parts else np.empty((0, dim), dtype=np.float32)
 
 
@@ -146,16 +149,21 @@ def build_index(
     root: Path,
     inputs: dict[str, Any],
     progress: Callable[[int, int], None] | None = None,
+    texts: Sequence[str] | None = None,
 ) -> tuple[str, Path, bool]:
     """Build the index for ``inputs`` with a local embedder unless it exists.
 
-    Returns ``(id, path, built)``.
+    ``texts`` are what gets embedded for each chunk (default: the chunk text). Returns
+    ``(id, path, built)``.
     """
     idx = index_id(inputs)
     if index_exists(root, inputs):
         return idx, root / idx, False
+    texts = [c.text for c in chunks] if texts is None else texts
+    if len(texts) != len(chunks):
+        raise IndexBuildError(f"{len(texts)} texts for {len(chunks)} chunks")
     started = time.perf_counter()
-    vectors = _embed(chunks, embedder, inputs["dim"], progress)
+    vectors = _embed(texts, embedder, inputs["dim"], progress)
     idx, path = save_index(chunks, vectors, root, inputs, time.perf_counter() - started)
     return idx, path, True
 

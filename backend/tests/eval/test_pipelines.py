@@ -10,6 +10,7 @@ import pytest
 from app.data.chunking import Chunk
 from app.data.multihop import load_dataset
 from app.eval.config import (
+    BM25,
     DenseRetrieval,
     Generation,
     Hybrid,
@@ -27,6 +28,7 @@ from app.eval.pipelines import (
     QueryOutput,
     RerankPipeline,
     UpstreamNotCachedError,
+    bm25_index,
     build_pipeline,
     chunk_metadata,
     excerpts_for,
@@ -273,6 +275,37 @@ def test_hybrid_config_needs_the_articles_for_its_bm25_index(toy_raw: Path) -> N
         build_pipeline(config, chunks, {}, dense=dense)
     pipeline = build_pipeline(config, chunks, {}, dense=dense, articles=articles)
     assert isinstance(pipeline, DensePipeline)
+
+
+class _OneRankingStore:
+    async def search(self, name, vector, limit, *, sources=None, days=None) -> list:
+        return [(cid, 0.0) for cid in ["d-a:000", "d-a:001", "d-b:000", "d-a:002"][:limit]]
+
+
+def test_dense_config_caps_chunks_per_article(toy_raw: Path) -> None:
+    query = load_dataset(toy_raw).queries[0]
+    dense = DenseInputs(_OneRankingStore(), "c", {query.qid: np.zeros(3)})  # type: ignore[arg-type]
+    config = RunConfig(
+        name="capped",
+        chunkset="chunks-0123456789ab",
+        retrieval=DenseRetrieval(kind="dense", max_per_article=1),
+    )
+    pipeline = build_pipeline(config, [], {}, dense=dense)
+    assert asyncio.run(pipeline.run(query)).chunk_ids == (
+        "d-a:000",
+        "d-b:000",
+        "d-a:001",
+        "d-a:002",
+    )
+
+
+def test_bm25_can_index_headed_passages(toy_raw: Path) -> None:
+    chunks, articles = _chunks_of(toy_raw)
+    title = articles[chunks[1].doc_id].title  # appears only in the header, not the chunk text
+    plain = bm25_index(chunks, articles, BM25())
+    headed = bm25_index(chunks, articles, BM25(), "outlet-day-title")
+    assert plain.search(title, 5) == []
+    assert headed.search(title, 5)[0] == chunks[1].chunk_id
 
 
 def test_chunk_metadata_is_outlet_and_utc_day(toy_raw: Path) -> None:

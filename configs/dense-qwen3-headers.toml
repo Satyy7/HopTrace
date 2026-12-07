@@ -1,0 +1,9 @@
+name = "dense-qwen3-headers"
+description = "dense-qwen3 over chunks indexed with their article header prefixed: outlet | UTC day | title, then the text."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+headers = "outlet-day-title"
