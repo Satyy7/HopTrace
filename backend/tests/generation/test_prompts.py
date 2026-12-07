@@ -9,6 +9,7 @@ from app.generation.prompts import CLOSED_BOOK_V1, PROMPTS, RAG_V1, Excerpt, get
 PINNED = {
     "closed-book-v1": "21135f146ffe5093144b1f7821581a9adc730ca807960cf17870a260217616cd",
     "rag-v1": "627c034d21d996aacfb374c856dccca63956c38152e410da37265a2bf50014de",
+    "rag-v2": "91528161925595262e698aaaa0bf3d6f697bd97c949a2d47645fd2641aa51336",
 }
 
 

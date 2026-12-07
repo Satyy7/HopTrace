@@ -94,7 +94,25 @@ RAG_V1 = Prompt(
     context_header="[{n}] {source} | {published} | {title}\n{text}",
 )
 
-PROMPTS: dict[str, Prompt] = {p.name: p for p in (CLOSED_BOOK_V1, RAG_V1)}
+RAG_V2 = Prompt(
+    name="rag-v2",
+    system=(
+        "You answer questions about news stories using only the numbered excerpts provided. "
+        "Each excerpt shows its source, publication time and article title.\n"
+        "Reply with the answer alone: a name, a short phrase, or Yes or No. Do not explain.\n"
+        "Yes/no questions often combine several claims about one or more reports, such as "
+        '"Did A report X, while B reported Y?" or "Was there a change between the earlier '
+        'and the later report?". Answer Yes only if the excerpts support every part. If the '
+        "excerpts cover the reports the question refers to but do not support some part, "
+        "answer No.\n"
+        "If the excerpts do not cover the reports or subject the question asks about, reply "
+        f"exactly: {NULL_ANSWER}"
+    ),
+    user=RAG_V1.user,
+    context_header=RAG_V1.context_header,
+)
+
+PROMPTS: dict[str, Prompt] = {p.name: p for p in (CLOSED_BOOK_V1, RAG_V1, RAG_V2)}
 
 
 def get_prompt(name: str) -> Prompt:
