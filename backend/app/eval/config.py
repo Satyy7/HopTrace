@@ -31,6 +31,9 @@ class RandomRetrieval(_Strict):
 class DenseRetrieval(_Strict):
     """Embeds the query and returns the nearest chunks from the content-hashed index.
 
+    ``embedder`` is local bge-base-en-v1.5 (CPU, free) or Qwen3-Embedding-8B through the
+    gateway (paid, pinned provider).
+
     ``outlets`` uses the news outlets a question names (queries without one are unchanged):
     ``"filter"`` ranks chunks from the named outlets first, then the rest of the unfiltered
     ranking; ``"quota"`` interleaves one ranking per named outlet with the unfiltered one,
@@ -38,7 +41,7 @@ class DenseRetrieval(_Strict):
     """
 
     kind: Literal["dense"]
-    embedder: Literal["bge-base-en-v1.5"] = "bge-base-en-v1.5"
+    embedder: Literal["bge-base-en-v1.5", "qwen3-embedding-8b"] = "bge-base-en-v1.5"
     outlets: Literal["filter", "quota"] | None = None
 
 

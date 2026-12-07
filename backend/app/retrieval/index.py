@@ -88,31 +88,39 @@ def _embed(
         parts.append(np.asarray(embedder.embed_documents(batch), dtype=np.float32))
         if progress is not None:
             progress(min(start + EMBED_BATCH, len(chunks)), len(chunks))
-    vectors = np.concatenate(parts) if parts else np.empty((0, dim), dtype=np.float32)
-    if vectors.shape != (len(chunks), dim):
+    return np.concatenate(parts) if parts else np.empty((0, dim), dtype=np.float32)
+
+
+def index_exists(root: Path, inputs: dict[str, Any]) -> bool:
+    """Whether the index for ``inputs`` is already built under ``root``."""
+    return (root / index_id(inputs) / "manifest.json").is_file()
+
+
+def save_index(
+    chunks: Sequence[Chunk],
+    vectors: np.ndarray,
+    root: Path,
+    inputs: dict[str, Any],
+    embed_seconds: float,
+) -> tuple[str, Path]:
+    """Check and write vectors embedded elsewhere as the index for ``inputs``.
+
+    Vectors must be ``(len(chunks), inputs["dim"])`` unit vectors in chunk order. The folder
+    is written under a temporary name and renamed, so a crash never leaves a half index; an
+    existing index is never overwritten.
+    """
+    idx = index_id(inputs)
+    target = root / idx
+    if target.exists():
+        raise FileExistsError(f"index {idx} already exists at {target}")
+    vectors = np.asarray(vectors, dtype=np.float32)
+    if vectors.shape != (len(chunks), inputs["dim"]):
         raise IndexBuildError(
-            f"expected vectors of shape {(len(chunks), dim)}, got {vectors.shape}"
+            f"expected vectors of shape {(len(chunks), inputs['dim'])}, got {vectors.shape}"
         )
     norms = np.linalg.norm(vectors, axis=1)
     if not np.allclose(norms, 1.0, atol=_UNIT_TOLERANCE):
         raise IndexBuildError("embedder returned vectors that are not unit length")
-    return vectors
-
-
-def build_index(
-    chunks: Sequence[Chunk],
-    embedder: Embedder,
-    root: Path,
-    inputs: dict[str, Any],
-    progress: Callable[[int, int], None] | None = None,
-) -> tuple[str, Path, bool]:
-    """Build the index for ``inputs`` unless it exists; return ``(id, path, built)``."""
-    idx = index_id(inputs)
-    target = root / idx
-    if (target / "manifest.json").is_file():
-        return idx, target, False
-    started = time.perf_counter()
-    vectors = _embed(chunks, embedder, inputs["dim"], progress)
     tmp = root / f".{idx}.tmp"
     shutil.rmtree(tmp, ignore_errors=True)  # leftovers of an interrupted build of this index
     tmp.mkdir(parents=True)
@@ -124,12 +132,32 @@ def build_index(
         "inputs": inputs,
         "points": len(chunk_ids),
         "vectors_sha256": hashlib.sha256((tmp / "vectors.npy").read_bytes()).hexdigest(),
-        "embed_seconds": round(time.perf_counter() - started, 1),
+        "embed_seconds": round(embed_seconds, 1),
         "built_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     tmp.rename(target)
-    return idx, target, True
+    return idx, target
+
+
+def build_index(
+    chunks: Sequence[Chunk],
+    embedder: Embedder,
+    root: Path,
+    inputs: dict[str, Any],
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[str, Path, bool]:
+    """Build the index for ``inputs`` with a local embedder unless it exists.
+
+    Returns ``(id, path, built)``.
+    """
+    idx = index_id(inputs)
+    if index_exists(root, inputs):
+        return idx, root / idx, False
+    started = time.perf_counter()
+    vectors = _embed(chunks, embedder, inputs["dim"], progress)
+    idx, path = save_index(chunks, vectors, root, inputs, time.perf_counter() - started)
+    return idx, path, True
 
 
 def load_index(root: Path, idx: str) -> DenseIndex:

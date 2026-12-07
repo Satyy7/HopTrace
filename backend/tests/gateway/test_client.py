@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from app.gateway.budget import CAPS_USD, BudgetGuard, Category, CategoryCapError, HardStopError
 from app.gateway.cache import ResponseCache
@@ -240,6 +240,12 @@ def test_out_of_credits_stops_sending_but_cache_still_serves(
 
     asyncio.run(scenario())
     assert len(fake.requests) == 2  # the third question was never sent
+
+
+def test_other_client_errors_pass_through(stores: tuple[ResponseCache, Ledger]) -> None:
+    fake = FakeOpenRouter(lambda _: (400, {"error": {"message": "bad request"}}, {}))
+    with pytest.raises(BadRequestError):
+        asyncio.run(make_gateway(fake, stores).chat(Category.DEBUG, BODY))
 
 
 def test_preflight_counts_cached_calls_as_free(stores: tuple[ResponseCache, Ledger]) -> None:

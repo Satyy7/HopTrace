@@ -5,6 +5,7 @@ import asyncio
 import json
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -59,9 +60,9 @@ from app.eval.runner import (
 )
 from app.eval.store import METRICS, RunStore
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD, BudgetError, Category
-from app.gateway.client import RunApprovalRequiredError, build_gateway
+from app.gateway.client import OutOfCreditsError, RunApprovalRequiredError, build_gateway
 from app.gateway.ledger import Ledger
-from app.gateway.models import APPROVED, GENERATOR
+from app.gateway.models import APPROVED, EMBEDDER, GENERATOR
 from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
 from app.gateway.tracing import build_tracer
@@ -72,12 +73,15 @@ from app.retrieval.index import (
     DenseIndex,
     IndexNotFoundError,
     build_index,
+    index_exists,
     index_id,
     index_inputs,
     load_index,
+    save_index,
 )
 from app.retrieval.local import EMBEDDER_DIM, EMBEDDER_NAME, LocalEmbedder, LocalReranker
 from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
+from app.retrieval.remote import QWEN3_DIM, QWEN3_NAME, QWEN3_REVISION, GatewayEmbedder
 
 Status = Literal["OK", "WARN", "FAIL"]
 
@@ -97,6 +101,7 @@ _EXPECTED_ERRORS = (
     IndexNotFoundError,
     ModelsDirNotSetError,
     NotDiagnosableError,
+    OutOfCreditsError,
     QdrantError,
     RunApprovalRequiredError,
     SplitIntegrityError,
@@ -360,11 +365,7 @@ def _generation_manifest(generation: Generation, report: PreflightReport) -> dic
             "prompt_sha256": prompt.sha256(),
             "max_tokens": generation.max_tokens,
             "context_k": generation.context_k,
-            "preflight": {
-                "calls": report.calls,
-                "cached_calls": report.cached_calls,
-                "estimate_usd": report.estimate_usd,
-            },
+            "preflight": _preflight_dict(report),
         }
     }
 
@@ -375,9 +376,26 @@ def _models_dir(settings: Settings) -> Path:
     return settings.models_dir
 
 
-def _index_inputs(settings: Settings, config: RunConfig) -> dict[str, Any]:
+def _index_inputs(settings: Settings, chunkset: str, retrieval: DenseRetrieval) -> dict[str, Any]:
+    if retrieval.embedder == QWEN3_NAME:
+        return index_inputs(chunkset, EMBEDDER.model, QWEN3_REVISION, QWEN3_DIM)
     revision = resolve_snapshot(_models_dir(settings), LOCAL_EMBEDDER).name
-    return index_inputs(config.chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM)
+    return index_inputs(chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM)
+
+
+def _print_preflight(what: str, report: PreflightReport) -> None:
+    print(
+        f"pre-flight ({what}): {report.calls} calls, {report.cached_calls} cached, "
+        f"estimate ${report.estimate_usd:.4f}"
+    )
+
+
+def _preflight_dict(report: PreflightReport) -> dict[str, Any]:
+    return {
+        "calls": report.calls,
+        "cached_calls": report.cached_calls,
+        "estimate_usd": report.estimate_usd,
+    }
 
 
 def _sources(
@@ -391,13 +409,20 @@ async def _dense_inputs(
     store: QdrantStore,
     settings: Settings,
     config: RunConfig,
+    retrieval: DenseRetrieval,
     inputs: RunInputs,
     chunks: Sequence[Chunk],
+    embedder: GatewayEmbedder | None,
 ) -> tuple[DenseInputs, dict[str, Any]]:
-    index = load_index(settings.data_dir / "indexes", index_id(_index_inputs(settings, config)))
+    """Load the index into Qdrant and embed the split's queries (API embedder if given)."""
+    built_from = _index_inputs(settings, config.chunkset, retrieval)
+    index = load_index(settings.data_dir / "indexes", index_id(built_from))
     await store.load(index, _sources(index, chunks, inputs.articles))
-    embedder = LocalEmbedder(_models_dir(settings))
-    vectors = embedder.embed_queries([q.query for q in inputs.queries])
+    queries = [q.query for q in inputs.queries]
+    if embedder is None:
+        vectors = LocalEmbedder(_models_dir(settings)).embed_queries(queries)
+    else:
+        vectors = await embedder.embed_queries(queries)
     qids = [q.qid for q in inputs.queries]
     collection = collection_name(index.index_id)
     dense = DenseInputs(store, collection, dict(zip(qids, vectors, strict=True)))
@@ -413,19 +438,38 @@ async def _run_eval(
     chunks: Sequence[Chunk],
 ) -> tuple[str, Path, dict[str, Any]] | None:
     generation = config.generation
-    if generation is None and args.dry_run:
+    retrieval = config.retrieval
+    api_embedder = isinstance(retrieval, DenseRetrieval) and retrieval.embedder == QWEN3_NAME
+    if generation is None and not api_embedder and args.dry_run:
         print("pre-flight: no paid calls")
         return None
     async with AsyncExitStack() as stack:
         extra: dict[str, Any] = {}
-        dense = gateway = tracer = None
-        if isinstance(config.retrieval, DenseRetrieval):
+        dense = gateway = tracer = embedder = None
+        if generation is not None or api_embedder:
+            gateway = await stack.enter_async_context(build_gateway(settings))
+        if api_embedder and gateway is not None:
+            # Query embeddings are needed to plan the generation prompts, so a dry run of a
+            # generating config sends them (about $0.001 for the dev split).
+            embedder = GatewayEmbedder(gateway)
+            report = gateway.preflight(
+                Category.EMBEDDINGS,
+                embedder.query_bodies([q.query for q in inputs.queries]),
+                approved_usd=args.approve_usd,
+            )
+            _print_preflight("query embeddings", report)
+            extra["query_embeddings"] = {"preflight": _preflight_dict(report)}
+            if args.dry_run and generation is None:
+                print("dry run: nothing sent")
+                return None
+        if isinstance(retrieval, DenseRetrieval):
             store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
-            dense, extra["index"] = await _dense_inputs(store, settings, config, inputs, chunks)
+            dense, extra["index"] = await _dense_inputs(
+                store, settings, config, retrieval, inputs, chunks, embedder
+            )
         if generation is not None:
             tracer = build_tracer(settings)
             stack.callback(tracer.close)
-            gateway = await stack.enter_async_context(build_gateway(settings))
         pipeline = build_pipeline(
             config,
             chunks,
@@ -441,10 +485,7 @@ async def _run_eval(
                 await pipeline.planned_bodies(inputs.queries),
                 approved_usd=args.approve_usd,
             )
-            print(
-                f"pre-flight: {report.calls} calls, {report.cached_calls} cached, "
-                f"estimate ${report.estimate_usd:.4f} (upper bound: full max_tokens output)"
-            )
+            _print_preflight("generation, upper bound: full max_tokens output", report)
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None
@@ -458,24 +499,61 @@ async def _run_eval(
         return run_id, run_dir, metrics
 
 
+async def _embed_with_api(
+    args: argparse.Namespace,
+    settings: Settings,
+    chunks: Sequence[Chunk],
+    root: Path,
+    inputs: dict[str, Any],
+) -> bool:
+    """Embed the chunk set through the gateway and save it; False on a dry run."""
+    async with build_gateway(settings) as gateway:
+        embedder = GatewayEmbedder(gateway)
+        texts = [c.text for c in chunks]
+        report = gateway.preflight(
+            Category.EMBEDDINGS, embedder.document_bodies(texts), approved_usd=args.approve_usd
+        )
+        _print_preflight("document embeddings", report)
+        if args.dry_run:
+            print("dry run: nothing sent")
+            return False
+        started = time.perf_counter()
+        vectors = await embedder.embed_documents(texts)
+    save_index(chunks, vectors, root, inputs, time.perf_counter() - started)
+    return True
+
+
 def _index(args: argparse.Namespace) -> int:
     settings = get_settings()
     config = load_config(Path(args.config))
-    if not isinstance(config.retrieval, DenseRetrieval):
+    retrieval = config.retrieval
+    if not isinstance(retrieval, DenseRetrieval):
         print(f"error: {args.config} does not use dense retrieval", file=sys.stderr)
         return 2
     chunks = load_chunks(chunkset_dir(settings.data_dir / "processed", config.chunkset))
-    inputs = _index_inputs(settings, config)
+    inputs = _index_inputs(settings, config.chunkset, retrieval)
     root = settings.data_dir / "indexes"
     target = index_id(inputs)
-    if not (root / target / "manifest.json").is_file():
-        print(f"embedding {len(chunks)} chunks into {target} (local CPU, one-time)")
-    embedder = LocalEmbedder(_models_dir(settings))
+    if retrieval.embedder == QWEN3_NAME:
+        built = False
+        if not index_exists(root, inputs):
+            print(f"embedding {len(chunks)} chunks into {target} ({EMBEDDER.model}, paid)")
+            if not asyncio.run(_embed_with_api(args, settings, chunks, root, inputs)):
+                return 0
+            built = True
+        idx, path = target, root / target
+    else:
+        if args.dry_run:
+            print("pre-flight: no paid calls (local embedder)")
+            return 0
+        if not index_exists(root, inputs):
+            print(f"embedding {len(chunks)} chunks into {target} (local CPU, one-time)")
+        embedder = LocalEmbedder(_models_dir(settings))
 
-    def progress(done: int, total: int) -> None:
-        print(f"  {done}/{total} chunks", flush=True)
+        def progress(done: int, total: int) -> None:
+            print(f"  {done}/{total} chunks", flush=True)
 
-    idx, path, built = build_index(chunks, embedder, root, inputs, progress)
+        idx, path, built = build_index(chunks, embedder, root, inputs, progress)
     index = load_index(root, idx)
     articles = {a.doc_id: a for a in load_dataset(_raw_dir(settings)).articles}
 
@@ -691,9 +769,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.set_defaults(func=_eval)
     index = sub.add_parser(
-        "index", help="embed the chunk set locally and load it into Qdrant (if missing)"
+        "index", help="embed the chunk set and load it into Qdrant (only what is missing)"
     )
     index.add_argument("config", help="a dense-retrieval run config, e.g. configs/dense-bge.toml")
+    index.add_argument(
+        "--approve-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="allow API embedding whose pre-flight estimate exceeds $0.25, up to this amount",
+    )
+    index.add_argument(
+        "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
+    )
     index.set_defaults(func=_index)
     compare = sub.add_parser("compare", help="paired comparison of two eval runs (b vs a)")
     compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")

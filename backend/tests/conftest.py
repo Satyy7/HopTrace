@@ -210,3 +210,64 @@ def fake_qdrant() -> FakeQdrant:
 @pytest.fixture
 def hash_embedder() -> HashEmbedder:
     return HashEmbedder()
+
+
+class FakeEmbeddingsAPI:
+    """Stands in for OpenRouter's embeddings endpoint behind a real ``Gateway``.
+
+    Vectors come from ``HashEmbedder`` at the API embedder's dimension; every request body
+    is recorded in ``sent``.
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        from app.retrieval.remote import QWEN3_DIM
+
+        self.sent: list[dict[str, Any]] = []
+        self._vectors = HashEmbedder(QWEN3_DIM)
+        self._tmp = tmp_path
+
+    def _reply(self, request: httpx2.Request) -> httpx2.Response:
+        from app.gateway.models import EMBEDDER
+
+        body = json.loads(request.content)
+        self.sent.append(body)
+        vectors = self._vectors.embed_documents(body["input"])
+        data = [
+            {"object": "embedding", "index": i, "embedding": v.tolist()}
+            for i, v in enumerate(vectors)
+        ]
+        usage = {"prompt_tokens": 10 * len(data), "total_tokens": 10 * len(data), "cost": 1e-7}
+        return httpx2.Response(
+            200,
+            json={"object": "list", "data": data, "model": EMBEDDER.model, "provider": "Nebius"}
+            | {"usage": usage},
+        )
+
+    def gateway(self, *args: Any, **kwargs: Any) -> Any:
+        """A gateway over this fake; signature-compatible with ``build_gateway``."""
+        from openai import AsyncOpenAI
+
+        from app.gateway.budget import BudgetGuard
+        from app.gateway.cache import ResponseCache
+        from app.gateway.client import Gateway
+        from app.gateway.ledger import Ledger
+        from app.gateway.models import EMBEDDER
+        from app.gateway.pricing import Price, PriceSnapshot
+
+        client = AsyncOpenAI(
+            api_key="test",
+            base_url="https://openrouter.test/api/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._reply)),
+        )
+        return Gateway(
+            client=client,
+            cache=ResponseCache(self._tmp / "cache.sqlite"),
+            ledger=Ledger(self._tmp / "ledger.sqlite"),
+            guard=BudgetGuard(),
+            prices=PriceSnapshot("t", {EMBEDDER.model: Price(1e-8, 0.0, 0.0, "x")}),
+        )
+
+
+@pytest.fixture
+def embeddings_api(tmp_path: Path) -> FakeEmbeddingsAPI:
+    return FakeEmbeddingsAPI(tmp_path)

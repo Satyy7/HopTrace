@@ -12,6 +12,7 @@ from app.retrieval.index import (
     index_id,
     index_inputs,
     load_index,
+    save_index,
 )
 
 INPUTS = index_inputs("chunks-0123456789ab", "BAAI/bge-base-en-v1.5", "rev1", 768)
@@ -75,3 +76,12 @@ def test_bad_vectors_are_refused_and_nothing_is_written(
 def test_missing_index_says_how_to_build_it(tmp_path: Path) -> None:
     with pytest.raises(IndexNotFoundError, match="uv run hoptrace index"):
         load_index(tmp_path, "idx-000000000000")
+
+
+def test_save_index_never_overwrites(tmp_path: Path, hash_embedder) -> None:
+    chunks = _chunks(3)
+    vectors = hash_embedder.embed_documents([c.text for c in chunks])
+    idx, _ = save_index(chunks, vectors, tmp_path, INPUTS, 1.0)
+    assert load_index(tmp_path, idx).manifest["embed_seconds"] == 1.0
+    with pytest.raises(FileExistsError, match="already exists"):
+        save_index(chunks, vectors, tmp_path, INPUTS, 1.0)

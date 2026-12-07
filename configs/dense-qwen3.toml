@@ -1,0 +1,8 @@
+name = "dense-qwen3"
+description = "Naive dense retrieval with Qwen3-Embedding-8B (API, 4096 dims) over raw chunk text, exact cosine top-k from Qdrant."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"

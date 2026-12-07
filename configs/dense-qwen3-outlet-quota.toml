@@ -1,0 +1,9 @@
+name = "dense-qwen3-outlet-quota"
+description = "dense-qwen3, with one ranking per named news outlet and the unfiltered ranking interleaved round-robin."
+chunkset = "chunks-491bf7d86cf6"
+retrieval_depth = 50
+
+[retrieval]
+kind = "dense"
+embedder = "qwen3-embedding-8b"
+outlets = "quota"

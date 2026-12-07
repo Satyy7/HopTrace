@@ -389,7 +389,7 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     # Dry run: estimate only, nothing sent, no run folder.
     assert main([*eval_args, "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "pre-flight: 4 calls, 0 cached, estimate $0.0000" in out
+    assert "pre-flight (generation, upper bound: full max_tokens output): 4 calls, 0 cached" in out
     assert "dry run: nothing sent" in out
     assert sent == [] and not (tmp_path / "runs" / "eval").exists()
 
@@ -418,7 +418,7 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
 
     # A rerun is served from the cache: free, and the pre-flight says so.
     assert main([*eval_args, "--dry-run"]) == 0
-    assert "pre-flight: 4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
+    assert "4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
 
     # Closed-book runs have no context to diagnose.
     assert main(["failures", run_dir.name]) == 2
@@ -487,6 +487,8 @@ def test_index_then_dense_eval_on_toy_data(
     assert main(["eval", str(config), "--split", "dev"]) == 2
     assert "run: uv run hoptrace index" in capsys.readouterr().err
 
+    assert main(["index", str(config), "--dry-run"]) == 0
+    assert "no paid calls (local embedder)" in capsys.readouterr().out
     assert main(["index", str(config)]) == 0
     out = capsys.readouterr().out
     assert "embedding" in out and ": built at" in out and ": loaded" in out
@@ -510,6 +512,66 @@ def test_index_then_dense_eval_on_toy_data(
     )
     assert main(["index", str(oracle)]) == 2
     assert "does not use dense retrieval" in capsys.readouterr().err
+
+
+def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
+    toy_raw: Path,
+    word_tokenizer_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_qdrant,
+    embeddings_api,
+) -> None:
+    data_dir = toy_raw.parents[1]
+    settings = _settings(  # an empty models dir: no local model may be touched
+        HOPTRACE_DATA_DIR=data_dir,
+        HOPTRACE_RUNS_DIR=tmp_path / "runs",
+        HOPTRACE_MODELS_DIR=tmp_path / "no-models",
+    )
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr("app.cli.tokenizer_file", lambda models_dir: word_tokenizer_file)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    monkeypatch.setattr("app.cli.build_gateway", embeddings_api.gateway)
+    monkeypatch.setattr(
+        "app.cli.QdrantStore",
+        lambda url: QdrantStore(url, transport=httpx2.MockTransport(fake_qdrant)),
+    )
+    assert main(["data", "chunk"]) == 0
+    assert main(["data", "split"]) == 0
+    [chunkset] = [p.name for p in (data_dir / "processed").iterdir()]
+    config = tmp_path / "dense-qwen3.toml"
+    config.write_text(
+        f'name = "dense-qwen3"\nchunkset = "{chunkset}"\n[retrieval]\nkind = "dense"\n'
+        'embedder = "qwen3-embedding-8b"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    # Dry runs estimate and send nothing.
+    assert main(["index", str(config), "--dry-run"]) == 0
+    assert "pre-flight (document embeddings): 1 calls, 0 cached" in capsys.readouterr().out
+    assert main(["eval", str(config), "--split", "dev", "--dry-run"]) == 0
+    assert "pre-flight (query embeddings): 1 calls, 0 cached" in capsys.readouterr().out
+    assert embeddings_api.sent == [] and not (data_dir / "indexes").exists()
+
+    assert main(["index", str(config)]) == 0
+    assert ": built at" in capsys.readouterr().out
+    assert main(["index", str(config)]) == 0
+    assert "already built" in capsys.readouterr().out
+    assert len(embeddings_api.sent) == 1
+
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    assert main(["eval", str(config), "--split", "dev"]) == 0
+    assert "pre-flight (query embeddings): 1 calls, 1 cached" in capsys.readouterr().out
+    assert len(embeddings_api.sent) == 2  # queries embedded once, then served from the cache
+    run_dir = sorted((tmp_path / "runs" / "eval").iterdir())[0]
+    manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+    assert manifest["index"]["embedder"] == "qwen/qwen3-embedding-8b"
+    assert manifest["index"]["dim"] == 4096
+    assert manifest["query_embeddings"]["preflight"]["calls"] == 1
 
 
 def test_models_dir_is_required_for_dense_configs(
