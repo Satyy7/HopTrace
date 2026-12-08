@@ -19,7 +19,7 @@ import httpx2
 import truststore
 
 from app.agent.prompts import get_check_prompt, get_decompose_prompt
-from app.artifacts import write_run_artifact, write_run_text
+from app.artifacts import create_run_dir, write_run_artifact, write_run_text
 from app.config import Settings, get_settings
 from app.data import download
 from app.data.chunking import MAX_TOKENS, Chunk, load_tokenizer, tokenizer_file
@@ -52,6 +52,17 @@ from app.eval.compare import (
 from app.eval.config import Agent, DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
 from app.eval.holm import holm_table, load_family
+from app.eval.judge import (
+    JUDGE_PROMPTS,
+    KAPPA_MIN,
+    AnswerPool,
+    Judge,
+    calibration,
+    collect_answers,
+    judge_all,
+    stratified_sample,
+)
+from app.eval.labels import LABEL_COUNT, label_items, label_sample, load_labels
 from app.eval.pipelines import (
     DenseInputs,
     StagePendingError,
@@ -76,7 +87,7 @@ from app.gateway.client import (
     build_gateway,
 )
 from app.gateway.ledger import Ledger
-from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, RERANKERS
+from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, JUDGE, RERANKERS
 from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
 from app.gateway.tracing import build_tracer
@@ -820,6 +831,95 @@ def _failures(args: argparse.Namespace) -> int:
     return 0
 
 
+def _labels_path(settings: Settings) -> Path:
+    return settings.data_dir / "labels" / "judge-labels.jsonl"
+
+
+def _answer_pool(settings: Settings) -> AnswerPool:
+    queries = {q.qid: q for q in load_dataset(_raw_dir(settings)).queries}
+    return collect_answers(settings.runs_dir / "eval", queries)
+
+
+def _label(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    path = _labels_path(settings)
+    sample = label_sample(_answer_pool(settings), args.count)
+    print(
+        f"{len(sample)} answers the rules could not score; label each against the reference "
+        f"answer (saved after every label to {path}; q stops, running again continues)"
+    )
+    labeled = label_items(sample, path)
+    print(f"\nlabeled {labeled} now, {len(load_labels(path))} in total -> {path}")
+    return 0
+
+
+def _print_agreement(name: str, result: dict[str, Any] | None) -> None:
+    if result is None:
+        print(f"  {name:13} none yet (run: uv run hoptrace label)")
+        return
+    low, high = result["kappa_ci95"]
+    print(
+        f"  {name:13} n={result['n']:4}  kappa {result['kappa']:.3f} [{low:.3f}, {high:.3f}]  "
+        f"agreement {result['agreement']:.3f}  unreadable {result['unreadable']}  "
+        f"{'pass' if result['passed'] else 'FAIL'}"
+    )
+
+
+def _judge_calibrate(args: argparse.Namespace) -> int:
+    return asyncio.run(_calibrate(args, get_settings()))
+
+
+async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
+    pool = _answer_pool(settings)
+    decided = [item for item, _ in pool.decided.values()]
+    rules = [
+        (item, pool.decided[item.key][1])
+        for item in stratified_sample(
+            decided, args.size, cell=lambda i: (i.question_type, pool.decided[i.key][1])
+        )
+    ]
+    hand = load_labels(_labels_path(settings))
+    items = list({item.key: item for item, _ in [*rules, *hand]}.values())
+    prompt = JUDGE_PROMPTS[args.prompt]
+    async with build_gateway(settings) as gateway:
+        judge = Judge(gateway, prompt)
+        calls = [(Category.JUDGE, judge.body(item)) for item in items]
+        reports = _preflight_calls(gateway, calls, args.approve_usd)
+        if args.dry_run:
+            print("dry run: nothing sent")
+            return 0
+        run_id, run_dir = create_run_dir(settings.runs_dir, "judge", "judge-calibrate")
+        gateway.bind_run(run_id)
+        judged, cost = await judge_all(judge, items)
+    result: dict[str, Any] = {
+        "run_id": run_id,
+        "judge": {
+            "model": JUDGE.model,
+            "provider": JUDGE.provider,
+            "reasoning": dict(JUDGE.reasoning or {}),
+            "prompt": prompt.name,
+            "prompt_sha256": prompt.sha256(),
+        },
+        "kappa_min": KAPPA_MIN,
+        "answer_runs": list(pool.runs),
+        "preflight": {str(c): _preflight_dict(r) for c, r in reports.items()},
+        "rule_decided": calibration(rules, judged),
+        "hand_labels": calibration(hand, judged) if hand else None,
+        "cost_usd": cost,
+    }
+    result["passed"] = result["rule_decided"]["passed"] and bool(
+        result["hand_labels"] and result["hand_labels"]["passed"]
+    )
+    path = run_dir / "calibration.json"
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"judge {JUDGE.model} with {prompt.name}; kappa must reach {KAPPA_MIN}")
+    _print_agreement("rule-decided", result["rule_decided"])
+    _print_agreement("hand labels", result["hand_labels"])
+    print(f"  {'passed' if result['passed'] else 'not passed'}; cost ${cost:.6f}")
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -936,6 +1036,37 @@ def build_parser() -> argparse.ArgumentParser:
     chosen.add_argument("--runs", nargs="+", metavar="RUN_ID", help="report exactly these runs")
     report.add_argument("--baseline", metavar="RUN_ID", help="add paired diffs against this run")
     report.set_defaults(func=_report)
+    judge = sub.add_parser("judge", help="LLM judge for the answers the rules cannot score")
+    judge_sub = judge.add_subparsers(dest="judge_command", required=True)
+    calibrate = judge_sub.add_parser(
+        "calibrate",
+        help="judge a stratified sample of rule-decided answers and the hand labels; kappa",
+    )
+    calibrate.add_argument(
+        "--size", type=int, default=300, help="rule-decided answers to judge (default 300)"
+    )
+    calibrate.add_argument("--prompt", choices=list(JUDGE_PROMPTS), default="judge-correct-v1")
+    calibrate.add_argument(
+        "--approve-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="allow a judge run whose pre-flight estimate exceeds $0.25, up to this amount",
+    )
+    calibrate.add_argument(
+        "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
+    )
+    calibrate.set_defaults(func=_judge_calibrate)
+    label = sub.add_parser(
+        "label", help="hand-label answers the rules cannot score (judge calibration)"
+    )
+    label.add_argument(
+        "--count",
+        type=int,
+        default=LABEL_COUNT,
+        help=f"answers in the label sample (default {LABEL_COUNT})",
+    )
+    label.set_defaults(func=_label)
     return parser
 
 

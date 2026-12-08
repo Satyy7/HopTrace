@@ -893,3 +893,88 @@ def test_runs_lists_runs_or_says_none(
     assert main(["runs", "--metric", "doc_mrr"]) == 0
     out = capsys.readouterr().out
     assert "doc_mrr" in out and "0.500" in out and out.rstrip().endswith("-")
+
+
+def _judge_gateway(tmp_path: Path, sent: list[dict]) -> Gateway:
+    """A real gateway whose judge always answers {"correct": true}."""
+    from app.gateway.models import JUDGE
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        content = '{"correct": true, "reason": "same"}'
+        return httpx2.Response(
+            200,
+            json={
+                "id": "j",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "provider": "Google AI Studio",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": 4e-5},
+            },
+        )
+
+    client = AsyncOpenAI(
+        api_key="test",
+        base_url="https://openrouter.test/api/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(reply)),
+    )
+    return Gateway(
+        client=client,
+        cache=ResponseCache(tmp_path / "judge-cache.sqlite"),
+        ledger=Ledger(tmp_path / "judge-ledger.sqlite"),
+        guard=BudgetGuard(),
+        prices=PriceSnapshot("t", {JUDGE.model: Price(2.5e-7, 1.5e-6, 0.0, "google-ai-studio")}),
+    )
+
+
+def test_label_then_judge_calibrate(
+    toy_raw: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir, runs_dir = toy_raw.parents[1], tmp_path / "runs"
+    queries = load_dataset(toy_raw).queries
+    rows = [
+        {
+            "qid": q.qid,
+            "question_type": str(q.question_type),
+            "answer": answer,
+            "answer_score": {"verdict": verdict, "decided_by": "rule", "reason": ""},
+        }
+        for q in queries
+        for answer, verdict in (("Free-form " + q.qid, "judge"), (q.answer, "correct"))
+    ]
+    for name, split, written in (("rag-dev", "dev", rows), ("rag-test", "test", rows[:1])):
+        run = runs_dir / "eval" / name
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(json.dumps({"split": split}), encoding="utf-8")
+        lines = written if split == "dev" else [{**written[0], "answer": "LEAK"}]
+        (run / "results.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8"
+        )
+    settings = _settings(HOPTRACE_DATA_DIR=data_dir, HOPTRACE_RUNS_DIR=runs_dir)
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    sent: list[dict] = []
+    monkeypatch.setattr("app.cli.build_gateway", lambda s: _judge_gateway(tmp_path, sent))
+
+    replies = iter(["y", "n", "q"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    assert main(["label", "--count", "4"]) == 0
+    out = capsys.readouterr().out
+    assert "labeled 2 now, 2 in total" in out and "LEAK" not in out
+
+    assert main(["judge", "calibrate", "--size", "4", "--dry-run"]) == 0
+    assert "pre-flight (judge)" in capsys.readouterr().out and sent == []
+
+    assert main(["judge", "calibrate", "--size", "4"]) == 0
+    out = capsys.readouterr().out
+    assert "hand labels   n=   2" in out and "not passed" in out  # one label says wrong
+    [run_dir] = (runs_dir / "judge").iterdir()
+    result = json.loads((run_dir / "calibration.json").read_text("utf-8"))
+    assert result["judge"]["prompt"] == "judge-correct-v1" and result["answer_runs"] == ["rag-dev"]
+    assert result["rule_decided"]["n"] >= 1 and result["hand_labels"]["n"] == 2
+    assert all(body["provider"]["only"] == ["google-ai-studio"] for body in sent)
