@@ -88,7 +88,11 @@ def label_items(
     }
     todo = [item for item in items if item.key not in done]
     path.parent.mkdir(parents=True, exist_ok=True)
-    rubric = f"Rules (the judge gets the same):\n{ANSWER_RUBRIC}"
+    rubric = (
+        f"Rules (the judge gets the same):\n{ANSWER_RUBRIC}\n"
+        "Compare the Candidate with the Reference only; do not judge whether either is true "
+        "or plausible."
+    )
     if todo:
         show(rubric)
     labeled = 0
