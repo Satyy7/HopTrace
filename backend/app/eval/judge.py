@@ -223,13 +223,17 @@ class AnswerPool:
 
 
 def collect_answers(eval_dir: Path, queries: Mapping[str, Query]) -> AnswerPool:
-    """Gather answers from every run folder on a judged split (never the test split)."""
+    """Gather answers from every run folder on a judged split (never the test split).
+
+    Judged copies of runs (manifest ``judged_from``) are skipped: their verdicts are the
+    judge's, not the rules'.
+    """
     pending: dict[tuple[str, str], Item] = {}
     decided: dict[tuple[str, str], tuple[Item, bool]] = {}
     runs = []
     for run_dir in sorted(p for p in eval_dir.iterdir() if (p / "results.jsonl").exists()):
         manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("split") not in JUDGED_SPLITS:
+        if manifest.get("split") not in JUDGED_SPLITS or "judged_from" in manifest:
             continue
         rows = _answer_rows(run_dir / "results.jsonl")
         if rows:

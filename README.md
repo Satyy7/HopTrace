@@ -33,6 +33,7 @@ uv run hoptrace failures <run_id>                      # primary failure cause p
 uv run hoptrace holm configs/families/dev-ablations.toml # Holm-corrected p-values, all claims
 uv run hoptrace label --set tune                       # hand-label answers the rules cannot score
 uv run hoptrace judge calibrate --labels holdout --dry-run  # judge vs rule verdicts and hand labels (kappa)
+uv run hoptrace judge apply RUN_ID --calibration CAL_ID --dry-run  # judged copies of answer runs
 uv run pytest
 uv run ruff check . ; uv run ruff format --check .
 ```

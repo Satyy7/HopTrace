@@ -68,6 +68,9 @@ def test_compare_reports_paired_diffs_and_mcnemar(make_run) -> None:
     # Answers include the null query: the strong run abstains correctly, the weak one does not.
     assert (result["answers"]["a"], result["answers"]["b"]) == (0.0, 1.0)
     assert result["answers"]["n"] == 4
+    # "Nobody" waits for the judge on answerable queries: wrong in "answers", right here.
+    upper = result["answers_upper"]
+    assert upper["b"] == 1.0 and upper["a"] == 0.75 and upper["n"] == 4 and "mcnemar_p" in upper
 
 
 def test_errored_queries_are_excluded_from_both_sides(make_run) -> None:

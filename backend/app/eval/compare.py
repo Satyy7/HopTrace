@@ -4,7 +4,9 @@ Both runs must use the same split (same hash) and the same dataset. Queries that
 either run are excluded and counted. For each metric the result is the mean difference
 ``b - a`` with a paired bootstrap 95% interval. Pass/fail metrics (``*complete@k`` and
 answer correctness, where a correct abstention on a null query counts as correct) also get
-an exact McNemar p-value. p-values are reported uncorrected;
+an exact McNemar p-value. Answers still waiting for the judge count as wrong in
+``answers``; ``answers_upper`` repeats the test with them counted as correct, so the two
+bracket any verdict the judge could give. p-values are reported uncorrected;
 when many comparisons are read together, that has to be kept in mind.
 """
 
@@ -97,6 +99,7 @@ def compare_runs(dir_a: Path, dir_b: Path) -> dict[str, Any]:
         "retrieval": None,
         "retrieval_by_type": None,
         "answers": None,
+        "answers_upper": None,
     }
 
     retrieved = [(ra, rb) for ra, rb in clean if ra["retrieval"] and rb["retrieval"]]
@@ -122,10 +125,11 @@ def compare_runs(dir_a: Path, dir_b: Path) -> dict[str, Any]:
         }
 
     answered = [(ra, rb) for ra, rb in clean if ra["answer_score"] and rb["answer_score"]]
-    if answered:
-        result["answers"] = _paired(
-            [float(ra["answer_score"]["verdict"] == "correct") for ra, _ in answered],
-            [float(rb["answer_score"]["verdict"] == "correct") for _, rb in answered],
-            True,
-        )
+    for key, counted in (("answers", {"correct"}), ("answers_upper", {"correct", "judge"})):
+        if answered:
+            result[key] = _paired(
+                [float(ra["answer_score"]["verdict"] in counted) for ra, _ in answered],
+                [float(rb["answer_score"]["verdict"] in counted) for _, rb in answered],
+                True,
+            )
     return result

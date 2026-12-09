@@ -951,7 +951,8 @@ def test_label_then_judge_calibrate(
     for name, split, written in (("rag-dev", "dev", rows), ("rag-test", "test", rows[:1])):
         run = runs_dir / "eval" / name
         run.mkdir(parents=True)
-        (run / "manifest.json").write_text(json.dumps({"split": split}), encoding="utf-8")
+        manifest = {"run_id": name, "split": split, "config": {"name": name.split("-")[0]}}
+        (run / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         lines = written if split == "dev" else [{**written[0], "answer": "LEAK"}]
         (run / "results.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8"
@@ -999,3 +1000,22 @@ def test_label_then_judge_calibrate(
     assert main(["judge", "calibrate", "--size", "4", "--labels", "holdout"]) == 0
     out = capsys.readouterr().out
     assert "none yet (run: uv run hoptrace label --set holdout)" in out and "not passed" in out
+
+    # Apply the calibrated judge: a judged copy of the dev run; test-split runs are refused.
+    calibrated = ["--calibration", run_dir.name]
+    assert main(["judge", "apply", "rag-dev", *calibrated, "--dry-run"]) == 0
+    assert "dry run: 4 pending answers in 1 runs" in capsys.readouterr().out
+    assert main(["judge", "apply", "rag-dev", *calibrated]) == 0
+    out = capsys.readouterr().out
+    assert "rag-dev -> rag-judged-" in out and "(0 still pending)" in out
+    [judged_dir] = (runs_dir / "eval").glob("rag-judged-*")
+    judged_rows = [json.loads(line) for line in (judged_dir / "results.jsonl").open()]
+    assert {r["answer_score"]["decided_by"] for r in judged_rows} == {"rule", "judge"}
+    [apply_dir] = (runs_dir / "judge").glob("judge-apply-*")
+    applied = json.loads((apply_dir / "apply.json").read_text("utf-8"))
+    assert applied["runs"][0]["judged"] == judged_dir.name and applied["answers"] == 4
+    assert applied["judge"]["calibrations"][0]["run_id"] == run_dir.name
+    assert main(["judge", "apply", "rag-test", *calibrated]) == 2
+    assert "not on a judged split" in capsys.readouterr().err
+    assert main(["judge", "apply", "rag-dev", "--calibration", "judge-calibrate-missing"]) == 2
+    assert "no judge calibration run" in capsys.readouterr().err

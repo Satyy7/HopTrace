@@ -48,12 +48,14 @@ from app.eval.compare import (
     compare_runs,
     find_run,
     format_p_value,
+    load_run,
 )
 from app.eval.config import Agent, DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
 from app.eval.holm import holm_table, load_family
 from app.eval.judge import (
     JUDGE_PROMPTS,
+    JUDGED_SPLITS,
     KAPPA_MIN,
     PRECHECK_RULE,
     AnswerPool,
@@ -63,6 +65,13 @@ from app.eval.judge import (
     judge_all,
     precheck,
     stratified_sample,
+)
+from app.eval.judged import (
+    JudgeMismatchError,
+    judge_info,
+    judged_rows,
+    pending_items,
+    write_judged_run,
 )
 from app.eval.labels import (
     LABEL_COUNT,
@@ -128,6 +137,7 @@ class ModelsDirNotSetError(RuntimeError):
 _EXPECTED_ERRORS = (
     BudgetError,
     IncomparableRunsError,
+    JudgeMismatchError,
     RunNotFoundError,
     ChecksumError,
     ChunksetNotFoundError,
@@ -764,6 +774,7 @@ def _compare(args: argparse.Namespace) -> int:
         print(_diff_line(name, entry))
     if result["answers"]:
         print(_diff_line("answer correct", result["answers"]))
+        print(_diff_line("if pending right", result["answers_upper"]))
     run_id, path = write_run_artifact(settings.runs_dir, "compare", "compare", result)
     print(f"run_id {run_id} -> {path}")
     return 0
@@ -947,6 +958,60 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _judge_apply(args: argparse.Namespace) -> int:
+    return asyncio.run(_apply(args, get_settings()))
+
+
+async def _apply(args: argparse.Namespace, settings: Settings) -> int:
+    calibrations = []
+    for run_id in args.calibration:
+        path = settings.runs_dir / "judge" / run_id / "calibration.json"
+        if not path.exists():
+            print(f"error: no judge calibration run {run_id!r}", file=sys.stderr)
+            return 2
+        calibrations.append(json.loads(path.read_text(encoding="utf-8")))
+    judge_config = judge_info(calibrations, JUDGE.model)
+    parents = []
+    for run_id in dict.fromkeys(args.runs):
+        manifest, rows = load_run(find_run(settings.runs_dir, run_id))
+        if manifest["split"] not in JUDGED_SPLITS or "judged_from" in manifest:
+            print(f"error: {run_id} is a judged copy or not on a judged split", file=sys.stderr)
+            return 2
+        parents.append((manifest, rows))
+    queries = {q.qid: q for q in load_dataset(_raw_dir(settings)).queries}
+    items = list({i.key: i for _, rows in parents for i in pending_items(rows, queries)}.values())
+    async with build_gateway(settings) as gateway:
+        judge = Judge(gateway, JUDGE_PROMPTS[judge_config["prompt"]])
+        calls = [(Category.JUDGE, judge.body(i)) for i in items if precheck(i) is None]
+        reports = _preflight_calls(gateway, calls, args.approve_usd)
+        if args.dry_run:
+            print(f"dry run: {len(items)} pending answers in {len(parents)} runs; nothing sent")
+            return 0
+        apply_id, apply_dir = create_run_dir(settings.runs_dir, "judge", "judge-apply")
+        gateway.bind_run(apply_id)
+        judged, cost = await judge_all(judge, items)
+    written = []
+    for manifest, rows in parents:
+        new_rows, pending = judged_rows(rows, queries, judged)
+        run_id, _ = write_judged_run(settings.runs_dir, manifest, new_rows, judge_config, apply_id)
+        written.append({"parent": manifest["run_id"], "judged": run_id, "still_pending": pending})
+        print(f"  {manifest['run_id']} -> {run_id} ({pending} still pending)")
+    result = {
+        "run_id": apply_id,
+        "judge": judge_config,
+        "answers": len(items),
+        "prechecked": sum(precheck(i) is not None for i in items),
+        "preflight": {str(c): _preflight_dict(r) for c, r in reports.items()},
+        "runs": written,
+        "cost_usd": cost,
+    }
+    path = apply_dir / "apply.json"
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"judged {len(items)} distinct pending answers; cost ${cost:.6f}")
+    print(f"run_id {apply_id} -> {path}")
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -1090,6 +1155,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
     )
     calibrate.set_defaults(func=_judge_calibrate)
+    apply = judge_sub.add_parser(
+        "apply",
+        help="judge the pending answers of answer runs; write judged copies as new eval runs",
+    )
+    apply.add_argument("runs", nargs="+", metavar="RUN_ID", help="answer runs (dev, pilot, smoke)")
+    apply.add_argument(
+        "--calibration",
+        nargs="+",
+        required=True,
+        metavar="RUN_ID",
+        help="calibration runs of the judge to apply (recorded with their kappas)",
+    )
+    apply.add_argument(
+        "--approve-usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="allow a judge run whose pre-flight estimate exceeds $0.25, up to this amount",
+    )
+    apply.add_argument("--dry-run", action="store_true", help="print the pre-flight and stop")
+    apply.set_defaults(func=_judge_apply)
     label = sub.add_parser(
         "label", help="hand-label answers the rules cannot score (judge calibration)"
     )
