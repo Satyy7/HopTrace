@@ -10,7 +10,9 @@ from app.eval.judge import (
     ANSWER_RUBRIC,
     JUDGE_CORRECT_V1,
     JUDGE_CORRECT_V2,
+    JUDGE_CORRECT_V3,
     JUDGE_PROMPTS,
+    PRECHECK_RULE,
     Item,
     Judge,
     Judgment,
@@ -20,6 +22,7 @@ from app.eval.judge import (
     collect_answers,
     judge_all,
     parse_judgment,
+    precheck,
     stratified_sample,
 )
 from app.gateway.budget import Category
@@ -32,12 +35,14 @@ def test_judge_prompt_hash_is_pinned() -> None:
     assert {name: p.sha256() for name, p in JUDGE_PROMPTS.items()} == {
         "judge-correct-v1": "4af6f0e72c7f2abd912981c71dd55757cefbac98b5618ddeeb3b99b48eef9a85",
         "judge-correct-v2": "dda3fd53fac06d0af7884e89567211bffc76a80585168444c56ab82e95904384",
+        "judge-correct-v3": "35db17970dde3e9fce290cb7f0a78751b934ba3a9939584fdd999b0a11914e24",
     }
 
 
-def test_judge_v2_carries_the_labelers_rubric_word_for_word() -> None:
-    assert ANSWER_RUBRIC in JUDGE_CORRECT_V2.system
-    assert "A bare Yes or No picks no option" in ANSWER_RUBRIC
+def test_the_latest_judge_carries_the_labelers_rubric_word_for_word() -> None:
+    assert ANSWER_RUBRIC in JUDGE_CORRECT_V3.system
+    assert "picks no option and is wrong, even when Yes seems to agree" in ANSWER_RUBRIC
+    assert ANSWER_RUBRIC not in JUDGE_CORRECT_V2.system  # v2 had the earlier wording
 
 
 @pytest.mark.parametrize(
@@ -129,6 +134,34 @@ def test_judge_asks_the_judge_model_under_the_judge_budget() -> None:
     assert body["messages"][1]["content"] == (
         "Question: Question 1?\nReference answer: A\nCandidate answer: A Inc."
     )
+
+
+@pytest.mark.parametrize(
+    ("question", "gold", "prediction", "decided"),
+    [
+        ("Was there a change or consistency?", "Change", "Yes.", True),
+        ("Was there a change or consistency?", "Consistent", "no", True),
+        ("Was there a change or consistency?", "Insufficient information.", "Yes", True),
+        ("Was there a change or consistency?", "Yes", "Yes", False),  # model or rules decide
+        ("Was there a change or consistency?", "No", "Yes", False),
+        ("Was there a change or consistency?", "Change", "Yes, a change", False),  # an option
+        ("Is A dearer, or is B?", "True", "Yes", False),  # True answers like Yes
+        ("Did the report stay consistent?", "Consistent", "Yes", False),  # offers no options
+    ],
+)
+def test_precheck_rejects_a_bare_yes_or_no_to_an_option_question(
+    question: str, gold: str, prediction: str, decided: bool
+) -> None:
+    item = Item("q-1", "temporal_query", question, gold, prediction)
+    assert (precheck(item) == Judgment(False, f"rule: {PRECHECK_RULE}")) is decided
+    assert (precheck(item) is None) is not decided
+
+
+def test_judge_does_not_send_a_prechecked_item() -> None:
+    gateway = _Gateway()
+    item = Item("q-1", "temporal_query", "Change or consistency?", "Change", "Yes")
+    judgment, cost = asyncio.run(Judge(gateway, JUDGE_CORRECT_V3).judge(item))  # type: ignore[arg-type]
+    assert judgment.correct is False and cost == 0.0 and gateway.calls == []
 
 
 def _write_run(eval_dir: Path, name: str, split: str, rows: list[dict[str, Any]]) -> None:

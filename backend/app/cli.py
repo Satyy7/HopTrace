@@ -55,11 +55,13 @@ from app.eval.holm import holm_table, load_family
 from app.eval.judge import (
     JUDGE_PROMPTS,
     KAPPA_MIN,
+    PRECHECK_RULE,
     AnswerPool,
     Judge,
     calibration,
     collect_answers,
     judge_all,
+    precheck,
     stratified_sample,
 )
 from app.eval.labels import (
@@ -850,13 +852,26 @@ def _answer_pool(settings: Settings) -> AnswerPool:
 def _label(args: argparse.Namespace) -> int:
     settings = get_settings()
     path = _labels_path(settings, args.set)
-    sample = label_sample(_answer_pool(settings), args.set, args.count)
+    if args.recheck:
+        calibration_file = settings.runs_dir / "judge" / args.recheck / "calibration.json"
+        if not calibration_file.exists():
+            print(f"error: no judge calibration run {args.recheck!r}", file=sys.stderr)
+            return 2
+        result = json.loads(calibration_file.read_text(encoding="utf-8"))
+        if result.get("hand_label_set") != args.set:
+            print(f"error: {args.recheck} did not score the {args.set} set", file=sys.stderr)
+            return 2
+        keys = {(d["qid"], d["prediction"]) for d in result["hand_labels"]["disagreements"]}
+        sample = [item for item, _ in load_labels(path) if item.key in keys]
+        what = f"labeled answers to re-check ({args.set} set; the earlier label is not shown)"
+    else:
+        sample = label_sample(_answer_pool(settings), args.set, args.count)
+        what = f"answers the rules could not score ({args.set} set)"
     print(
-        f"{len(sample)} answers the rules could not score ({args.set} set); label each "
-        f"against the reference answer by the rules below (saved after every label to "
-        f"{path}; q stops, running again continues)"
+        f"{len(sample)} {what}; label each against the reference answer by the rules below "
+        f"(saved after every label to {path}; q stops, running again continues)"
     )
-    labeled = label_items(sample, path)
+    labeled = label_items(sample, path, recheck_of=args.recheck)
     print(f"\nlabeled {labeled} now, {len(load_labels(path))} in total -> {path}")
     return 0
 
@@ -892,7 +907,7 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
     prompt = JUDGE_PROMPTS[args.prompt]
     async with build_gateway(settings) as gateway:
         judge = Judge(gateway, prompt)
-        calls = [(Category.JUDGE, judge.body(item)) for item in items]
+        calls = [(Category.JUDGE, judge.body(i)) for i in items if precheck(i) is None]
         reports = _preflight_calls(gateway, calls, args.approve_usd)
         if args.dry_run:
             print("dry run: nothing sent")
@@ -908,6 +923,7 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
             "reasoning": dict(JUDGE.reasoning or {}),
             "prompt": prompt.name,
             "prompt_sha256": prompt.sha256(),
+            "precheck": PRECHECK_RULE,
         },
         "kappa_min": KAPPA_MIN,
         "answer_runs": list(pool.runs),
@@ -1056,7 +1072,7 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument(
         "--size", type=int, default=300, help="rule-decided answers to judge (default 300)"
     )
-    calibrate.add_argument("--prompt", choices=list(JUDGE_PROMPTS), default="judge-correct-v2")
+    calibrate.add_argument("--prompt", choices=list(JUDGE_PROMPTS), default="judge-correct-v3")
     calibrate.add_argument(
         "--labels",
         choices=LABEL_SETS,
@@ -1083,6 +1099,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=LABEL_COUNT,
         help=f"answers in the label sample (default {LABEL_COUNT})",
+    )
+    label.add_argument(
+        "--recheck",
+        metavar="RUN_ID",
+        help="re-label, blind, the answers a judge calibration run disagreed on",
     )
     label.set_defaults(func=_label)
     return parser

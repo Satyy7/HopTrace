@@ -6,6 +6,10 @@ scored only with a frozen prompt). Labelers follow ``ANSWER_RUBRIC``, the rules 
 gets. Answers are shown one at a time without the judge's verdict; each label is appended to
 a JSONL file at once, so a session can stop and continue later. Each row keeps the
 question, reference and prediction it labels, and the hash of the rubric it followed.
+
+A re-check asks again, blind, about chosen items (the disagreements of a calibration run).
+The new label is appended with the run it re-checks; the latest label of an item counts,
+and the file keeps every earlier one.
 """
 
 import hashlib
@@ -13,7 +17,7 @@ import json
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from app.eval.judge import ANSWER_RUBRIC, AnswerPool, Item, stratified_sample
 
@@ -44,19 +48,22 @@ def label_sample(
     return stratified_sample(rest, count, cell=_question_type, seed=1)
 
 
-def load_labels(path: Path) -> list[tuple[Item, bool]]:
-    """Labeled items in file order (empty if the file does not exist yet)."""
+def _rows(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    labeled = []
     with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            row = json.loads(line)
-            item = Item(
-                row["qid"], row["question_type"], row["question"], row["gold"], row["prediction"]
-            )
-            labeled.append((item, bool(row["correct"])))
-    return labeled
+        return [json.loads(line) for line in handle]
+
+
+def load_labels(path: Path) -> list[tuple[Item, bool]]:
+    """Labeled items in first-label order, each with its latest label (empty if no file)."""
+    latest: dict[tuple[str, str], tuple[Item, bool]] = {}
+    for row in _rows(path):
+        item = Item(
+            row["qid"], row["question_type"], row["question"], row["gold"], row["prediction"]
+        )
+        latest[item.key] = (item, bool(row["correct"]))
+    return list(latest.values())
 
 
 def label_items(
@@ -64,15 +71,21 @@ def label_items(
     path: Path,
     ask: Callable[[str], str] | None = None,
     show: Callable[[str], None] = print,
+    recheck_of: str | None = None,
 ) -> int:
     """Ask for a label on each unlabeled item; append it to ``path``. Return how many.
 
-    The rubric is shown first. Answers: ``y`` (same as the reference), ``n`` (not the
-    same), ``s`` (skip), ``r`` (show the rubric again), ``q`` (stop). ``ask`` defaults to
-    ``input``.
+    With ``recheck_of`` (a calibration run id), ask about each item not yet re-checked for
+    that run, labeled before or not. The rubric is shown first. Answers: ``y`` (same as the
+    reference), ``n`` (not the same), ``s`` (skip), ``r`` (show the rubric again), ``q``
+    (stop). ``ask`` defaults to ``input``.
     """
     ask = ask or input
-    done = {item.key for item, _ in load_labels(path)}
+    done = {
+        (row["qid"], row["prediction"])
+        for row in _rows(path)
+        if recheck_of is None or row.get("recheck_of") == recheck_of
+    }
     todo = [item for item in items if item.key not in done]
     path.parent.mkdir(parents=True, exist_ok=True)
     rubric = f"Rules (the judge gets the same):\n{ANSWER_RUBRIC}"
@@ -98,6 +111,7 @@ def label_items(
             "prediction": item.prediction,
             "correct": answer == "y",
             "rubric_sha256": RUBRIC_SHA256,
+            **({"recheck_of": recheck_of} if recheck_of else {}),
             "labeled_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
         with path.open("a", encoding="utf-8") as handle:

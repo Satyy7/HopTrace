@@ -977,11 +977,23 @@ def test_label_then_judge_calibrate(
     assert "tune labels   n=   2" in out and "not passed" in out  # one label says wrong
     [run_dir] = (runs_dir / "judge").iterdir()
     result = json.loads((run_dir / "calibration.json").read_text("utf-8"))
-    assert result["judge"]["prompt"] == "judge-correct-v2" and result["answer_runs"] == ["rag-dev"]
+    assert result["judge"]["prompt"] == "judge-correct-v3" and result["answer_runs"] == ["rag-dev"]
     assert result["hand_label_set"] == "tune"
     assert result["hand_label_file"] == "judge-labels-tune.jsonl"
     assert result["rule_decided"]["n"] >= 1 and result["hand_labels"]["n"] == 2
     assert all(body["provider"]["only"] == ["google-ai-studio"] for body in sent)
+
+    # Re-check, blind, the one answer the judge disagreed on; the new label counts.
+    [disagreement] = result["hand_labels"]["disagreements"]
+    replies = iter(["y"])
+    assert main(["label", "--recheck", run_dir.name]) == 0
+    out = capsys.readouterr().out
+    assert "1 labeled answers to re-check (tune set" in out and "labeled 1 now, 2 in total" in out
+    assert disagreement["prediction"] in out
+    assert main(["label", "--set", "holdout", "--recheck", run_dir.name]) == 2
+    assert "did not score the holdout set" in capsys.readouterr().err
+    assert main(["label", "--recheck", "judge-calibrate-missing"]) == 2
+    assert "no judge calibration run" in capsys.readouterr().err
 
     # The holdout set has no labels yet: the run says how to add them and does not pass.
     assert main(["judge", "calibrate", "--size", "4", "--labels", "holdout"]) == 0

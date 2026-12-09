@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from app.data.multihop import Query
+from app.eval.answers import normalize
 from app.gateway.budget import Category
 from app.gateway.client import Gateway
 from app.gateway.models import JUDGE, chat_body
@@ -50,7 +51,7 @@ JUDGE_CORRECT_V1 = Prompt(
     ),
     user="Question: {question}\nReference answer: {gold}\nCandidate answer: {prediction}",
 )
-ANSWER_RUBRIC = (
+_RUBRIC_HEAD = (
     "- Correct if the candidate gives the same answer as the reference: the same person, "
     "organization, thing, place, date or value, or the same option, in any wording (an "
     "abbreviation, a fuller or shorter name, a synonym such as 'No discrepancy' for 'Agree', "
@@ -59,27 +60,40 @@ ANSWER_RUBRIC = (
     "or states in words the option that Yes or No stands for in the question.\n"
     "- If the question offers options ('A or B?') and the reference names one, correct only "
     "if the candidate names that option or an equivalent. A bare Yes or No picks no option "
-    "and is wrong.\n"
+    "and is wrong"
+)
+_RUBRIC_TAIL = (
+    ".\n"
     "- If the reference is 'Insufficient information.', correct only if the candidate also "
     "declines to answer.\n"
     "- Wrong if the candidate gives a different answer, several answers, no clear answer "
     "(such as notes or a description that never states one), or declines to answer when "
     "the reference gives one."
 )
+_RUBRIC_V2 = _RUBRIC_HEAD + _RUBRIC_TAIL
+ANSWER_RUBRIC = _RUBRIC_HEAD + ", even when Yes seems to agree with that option" + _RUBRIC_TAIL
 """The grading rules: shown to hand labelers and part of the judge prompt, word for word."""
 
-JUDGE_CORRECT_V2 = Prompt(
-    name="judge-correct-v2",
-    system=(
-        "You grade answers to questions about news articles. You get the question, the "
-        "reference answer and a candidate answer. Decide whether the candidate gives the "
-        "same answer as the reference.\n"
-        f"Rules:\n{ANSWER_RUBRIC}\n"
-        'Reply with JSON only: {"correct": true or false, "reason": "<at most 15 words>"}'
-    ),
-    user="Question: {question}\nReference answer: {gold}\nCandidate answer: {prediction}",
-)
-JUDGE_PROMPTS: dict[str, Prompt] = {p.name: p for p in (JUDGE_CORRECT_V1, JUDGE_CORRECT_V2)}
+
+def _judge_prompt(name: str, rubric: str) -> Prompt:
+    return Prompt(
+        name=name,
+        system=(
+            "You grade answers to questions about news articles. You get the question, the "
+            "reference answer and a candidate answer. Decide whether the candidate gives the "
+            "same answer as the reference.\n"
+            f"Rules:\n{rubric}\n"
+            'Reply with JSON only: {"correct": true or false, "reason": "<at most 15 words>"}'
+        ),
+        user="Question: {question}\nReference answer: {gold}\nCandidate answer: {prediction}",
+    )
+
+
+JUDGE_CORRECT_V2 = _judge_prompt("judge-correct-v2", _RUBRIC_V2)
+JUDGE_CORRECT_V3 = _judge_prompt("judge-correct-v3", ANSWER_RUBRIC)
+JUDGE_PROMPTS: dict[str, Prompt] = {
+    p.name: p for p in (JUDGE_CORRECT_V1, JUDGE_CORRECT_V2, JUDGE_CORRECT_V3)
+}
 
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -120,8 +134,28 @@ def parse_judgment(text: str) -> Judgment:
     return Judgment(data["correct"], str(data.get("reason", "")).strip())
 
 
+_YES_NO = frozenset({("yes",), ("no",), ("true",), ("false",)})
+PRECHECK_RULE = (
+    "a bare Yes or No to a question that offers options ('A or B?') is wrong when the "
+    "reference names an option (is not Yes, No, True or False)"
+)
+"""The rubric's one mechanical rule: applied in code, before (and instead of) the model."""
+
+
+def precheck(item: Item) -> Judgment | None:
+    """Apply ``PRECHECK_RULE``; None when the model must decide."""
+    offers_options = "or" in normalize(item.question)
+    bare = tuple(normalize(item.prediction)) in _YES_NO
+    if offers_options and bare and tuple(normalize(item.gold)) not in _YES_NO:
+        return Judgment(False, f"rule: {PRECHECK_RULE}")
+    return None
+
+
 class Judge:
-    """Asks the judge model whether a prediction matches the reference answer."""
+    """Asks the judge model whether a prediction matches the reference answer.
+
+    Items ``precheck`` decides are not sent.
+    """
 
     def __init__(self, gateway: Gateway, prompt: Prompt, max_tokens: int = 64) -> None:
         """Send through ``gateway`` under the judge budget, with ``prompt``."""
@@ -139,7 +173,9 @@ class Judge:
         return chat_body(JUDGE, messages, max_tokens=self._max_tokens)
 
     async def judge(self, item: Item) -> tuple[Judgment, float]:
-        """Return the judgment and its cost (cache hits cost $0)."""
+        """Return the judgment and its cost (cache hits and pre-checked items cost $0)."""
+        if decided := precheck(item):
+            return decided, 0.0
         result = await self._gateway.chat(Category.JUDGE, self.body(item))
         return parse_judgment(result.text), result.cost_usd
 

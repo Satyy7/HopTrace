@@ -49,6 +49,28 @@ def test_labels_are_saved_one_by_one_and_a_session_continues(tmp_path: Path) -> 
     assert shown == []
 
 
+def test_a_recheck_asks_again_and_the_latest_label_counts(tmp_path: Path) -> None:
+    path = tmp_path / "judge-labels-tune.jsonl"
+    items = [_item(n) for n in range(3)]
+    _, ask = _answers("y", "y", "n")
+    label_items(items, path, ask=ask, show=lambda _: None)  # type: ignore[arg-type]
+
+    shown: list[str] = []
+    _, ask = _answers("n", "q")
+    assert label_items(items[:2], path, ask=ask, show=shown.append, recheck_of="run-1") == 1  # type: ignore[arg-type]
+    assert "Candidate: Prediction 0" in shown[1]
+    assert [label for _, label in load_labels(path)] == [False, True, False]
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 4 and rows[-1]["recheck_of"] == "run-1" and "recheck_of" not in rows[0]
+
+    # Continuing the re-check asks only about the item not yet re-checked for that run.
+    shown.clear()
+    _, ask = _answers("n")
+    assert label_items(items[:2], path, ask=ask, show=shown.append, recheck_of="run-1") == 1  # type: ignore[arg-type]
+    assert shown[1].startswith("\n[1/1]") and "Prediction 1" in shown[1]
+    assert [label for _, label in load_labels(path)] == [False, False, False]
+
+
 def test_label_sample_spreads_over_question_types() -> None:
     pending = {i.key: i for i in [_item(n) for n in range(6)] + [_item(9, "null_query")]}
     sample = label_sample(AnswerPool(pending, {}, ()), count=4)
