@@ -1019,3 +1019,37 @@ def test_label_then_judge_calibrate(
     assert "not on a judged split" in capsys.readouterr().err
     assert main(["judge", "apply", "rag-dev", "--calibration", "judge-calibrate-missing"]) == 2
     assert "no judge calibration run" in capsys.readouterr().err
+
+
+def test_holm_marks_claims_that_hold_under_every_bound(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def row(label: str, significant: bool, robust: bool, bounds: dict | None) -> dict:
+        return {
+            "label": label,
+            "metric": "answer_correct",
+            "diff": 0.011,
+            "diff_ci95": [-0.001, 0.022],
+            "p": 0.08,
+            "p_holm": 0.04 if significant else 0.5,
+            "p_holm_lower": 0.06,
+            "p_holm_upper": 0.01,
+            "significant": significant,
+            "significant_all_bounds": robust,
+            "bounds": bounds,
+        }
+
+    bounds = {"diff_lower": 0.011, "diff_upper": 0.012}
+    table = {
+        "family": "f",
+        "alpha": 0.05,
+        "tests": [row("judged only", True, False, bounds), row("robust", True, True, None)],
+    }
+    monkeypatch.setattr("app.cli.holm_table", lambda runs_dir, family: table)
+    monkeypatch.setattr("app.cli.load_family", lambda path: None)
+    monkeypatch.setattr("app.cli.get_settings", lambda: _settings(HOPTRACE_RUNS_DIR=tmp_path))
+    assert main(["holm", "family.toml"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2].startswith("  ? judged only") and "bounds +0.011..+0.012" in lines[2]
+    assert "Holm p 0.06..0.01" in lines[2]
+    assert lines[3].startswith("  * robust") and "bounds" not in lines[3]

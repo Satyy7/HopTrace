@@ -784,14 +784,22 @@ def _holm(args: argparse.Namespace) -> int:
     settings = get_settings()
     result = holm_table(settings.runs_dir, load_family(Path(args.family)))
     print(f"{result['family']}: {len(result['tests'])} tests, Holm at alpha {result['alpha']}")
+    print("  * significant under every bound; ? significant on the judged answers only")
     for row in result["tests"]:
         low, high = row["diff_ci95"]
-        mark = "*" if row["significant"] else " "
-        print(
+        mark = "*" if row["significant_all_bounds"] else "?" if row["significant"] else " "
+        line = (
             f"  {mark} {row['label'][:44]:44s} {row['metric']:17s} {row['diff']:+.3f} "
             f"[{low:+.3f}, {high:+.3f}]  p={format_p_value(row['p']):>8s}  "
             f"Holm p={format_p_value(row['p_holm']):>8s}"
         )
+        if row["bounds"]:
+            line += (
+                f"  bounds {row['bounds']['diff_lower']:+.3f}..{row['bounds']['diff_upper']:+.3f}"
+                f" Holm p {format_p_value(row['p_holm_lower'])}"
+                f"..{format_p_value(row['p_holm_upper'])}"
+            )
+        print(line)
     run_id, path = write_run_artifact(settings.runs_dir, "holm", "holm", result)
     print(f"run_id {run_id} -> {path}")
     return 0

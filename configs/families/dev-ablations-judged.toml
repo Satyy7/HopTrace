@@ -1,0 +1,218 @@
+name = "dev-ablations-judged"
+description = """The dev-ablations family with answer claims measured on judged copies of the answer \
+runs (the judge settles the answers the rules leave open), each with bounds from the parent runs \
+(open answers counted wrong / right), plus the agent claims. Holm is applied to the judged, lower \
+and upper p-values; a claim is robust when it is significant under all three. Retrieval \
+claims are unchanged."""
+alpha = 0.05
+
+# Answer accuracy: judged copies, with bounds from the parent runs
+[[test]]
+label = "best pipeline vs closed-book"
+compare = "compare-20261209T060217Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060219Z"
+
+[[test]]
+label = "best pipeline vs naive RAG"
+compare = "compare-20261209T060225Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060232Z"
+
+[[test]]
+label = "naive RAG vs closed-book"
+compare = "compare-20261209T060234Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060236Z"
+
+[[test]]
+label = "outlet quota (answers)"
+compare = "compare-20261209T060243Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060249Z"
+
+[[test]]
+label = "Qwen3 embedder (answers)"
+compare = "compare-20261209T060256Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060302Z"
+
+[[test]]
+label = "date quota (answers)"
+compare = "compare-20261209T060309Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060316Z"
+
+[[test]]
+label = "rag-v2 prompt (answers)"
+compare = "compare-20261209T060322Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060329Z"
+
+[[test]]
+label = "128-token chunks (answers)"
+compare = "compare-20261209T060335Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060342Z"
+
+[[test]]
+label = "hybrid BM25 w0.25 (answers)"
+compare = "compare-20261209T060348Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060354Z"
+
+[[test]]
+label = "one chunk per article (answers)"
+compare = "compare-20261209T060400Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060406Z"
+
+[[test]]
+label = "agent, round-robin merge (answers)"
+compare = "compare-20261209T060413Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060419Z"
+
+[[test]]
+label = "agent, question-first merge (answers)"
+compare = "compare-20261209T060426Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060432Z"
+
+[[test]]
+label = "evidence-notes prompt, agent (answers)"
+compare = "compare-20261209T060439Z"
+metric = "answer_correct"
+bounds = "compare-20261209T060445Z"
+
+# Retrieval (unchanged claims)
+[[test]]
+label = "best retrieval vs naive dense"
+compare = "compare-20261207T102303Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "best retrieval vs naive dense"
+compare = "compare-20261207T102303Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "outlet filter, bge"
+compare = "compare-20261206T181943Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "outlet quota, bge"
+compare = "compare-20261206T181948Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "outlet quota vs filter, bge"
+compare = "compare-20261206T181953Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "Qwen3 vs bge, plain"
+compare = "compare-20261207T070049Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "Qwen3 vs bge, outlet quota"
+compare = "compare-20261207T070054Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "date quota"
+compare = "compare-20261207T072824Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "128-token chunks"
+compare = "compare-20261207T102142Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "512-token chunks"
+compare = "compare-20261207T102148Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1, plain dense"
+compare = "compare-20261207T092013Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1"
+compare = "compare-20261207T092444Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.5"
+compare = "compare-20261207T092451Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.25"
+compare = "compare-20261207T092459Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "contextual headers, plain dense"
+compare = "compare-20261207T094454Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "contextual headers"
+compare = "compare-20261207T094505Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "date quota"
+compare = "compare-20261207T072824Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "hybrid BM25 w1, plain dense"
+compare = "compare-20261207T092013Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "hybrid BM25 w0.25"
+compare = "compare-20261207T092459Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "one chunk per article"
+compare = "compare-20261207T095249Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "two chunks per article"
+compare = "compare-20261207T095304Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "three chunks per article"
+compare = "compare-20261207T095318Z"
+metric = "chunk_complete@10"
+
+# Retrieval: the agent
+[[test]]
+label = "agent, round-robin merge"
+compare = "compare-20261209T060419Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "agent, round-robin merge"
+compare = "compare-20261209T060419Z"
+metric = "chunk_complete@10"
+
+[[test]]
+label = "agent, question-first merge"
+compare = "compare-20261209T060432Z"
+metric = "doc_complete@10"
+
+[[test]]
+label = "agent, question-first merge"
+compare = "compare-20261209T060432Z"
+metric = "chunk_complete@10"
