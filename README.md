@@ -31,8 +31,8 @@ uv run hoptrace compare <run_a> <run_b>                # paired diffs, bootstrap
 uv run hoptrace report --split dev                     # markdown table of every dev run
 uv run hoptrace failures <run_id>                      # primary failure cause per query
 uv run hoptrace holm configs/families/dev-ablations.toml # Holm-corrected p-values, all claims
-uv run hoptrace label                                  # hand-label answers the rules cannot score
-uv run hoptrace judge calibrate --dry-run              # judge vs rule verdicts and hand labels (kappa)
+uv run hoptrace label --set tune                       # hand-label answers the rules cannot score
+uv run hoptrace judge calibrate --labels holdout --dry-run  # judge vs rule verdicts and hand labels (kappa)
 uv run pytest
 uv run ruff check . ; uv run ruff format --check .
 ```

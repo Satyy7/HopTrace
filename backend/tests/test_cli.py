@@ -966,15 +966,24 @@ def test_label_then_judge_calibrate(
     assert main(["label", "--count", "4"]) == 0
     out = capsys.readouterr().out
     assert "labeled 2 now, 2 in total" in out and "LEAK" not in out
+    assert "(tune set)" in out and "A bare Yes or No picks no option" in out
+    assert (data_dir / "labels" / "judge-labels-tune.jsonl").exists()
 
     assert main(["judge", "calibrate", "--size", "4", "--dry-run"]) == 0
     assert "pre-flight (judge)" in capsys.readouterr().out and sent == []
 
     assert main(["judge", "calibrate", "--size", "4"]) == 0
     out = capsys.readouterr().out
-    assert "hand labels   n=   2" in out and "not passed" in out  # one label says wrong
+    assert "tune labels   n=   2" in out and "not passed" in out  # one label says wrong
     [run_dir] = (runs_dir / "judge").iterdir()
     result = json.loads((run_dir / "calibration.json").read_text("utf-8"))
-    assert result["judge"]["prompt"] == "judge-correct-v1" and result["answer_runs"] == ["rag-dev"]
+    assert result["judge"]["prompt"] == "judge-correct-v2" and result["answer_runs"] == ["rag-dev"]
+    assert result["hand_label_set"] == "tune"
+    assert result["hand_label_file"] == "judge-labels-tune.jsonl"
     assert result["rule_decided"]["n"] >= 1 and result["hand_labels"]["n"] == 2
     assert all(body["provider"]["only"] == ["google-ai-studio"] for body in sent)
+
+    # The holdout set has no labels yet: the run says how to add them and does not pass.
+    assert main(["judge", "calibrate", "--size", "4", "--labels", "holdout"]) == 0
+    out = capsys.readouterr().out
+    assert "none yet (run: uv run hoptrace label --set holdout)" in out and "not passed" in out

@@ -50,7 +50,36 @@ JUDGE_CORRECT_V1 = Prompt(
     ),
     user="Question: {question}\nReference answer: {gold}\nCandidate answer: {prediction}",
 )
-JUDGE_PROMPTS: dict[str, Prompt] = {p.name: p for p in (JUDGE_CORRECT_V1,)}
+ANSWER_RUBRIC = (
+    "- Correct if the candidate gives the same answer as the reference: the same person, "
+    "organization, thing, place, date or value, or the same option, in any wording (an "
+    "abbreviation, a fuller or shorter name, a synonym such as 'No discrepancy' for 'Agree', "
+    "or extra words that do not change the answer).\n"
+    "- If the reference is Yes or No, correct only if the candidate gives the same Yes or No, "
+    "or states in words the option that Yes or No stands for in the question.\n"
+    "- If the question offers options ('A or B?') and the reference names one, correct only "
+    "if the candidate names that option or an equivalent. A bare Yes or No picks no option "
+    "and is wrong.\n"
+    "- If the reference is 'Insufficient information.', correct only if the candidate also "
+    "declines to answer.\n"
+    "- Wrong if the candidate gives a different answer, several answers, no clear answer "
+    "(such as notes or a description that never states one), or declines to answer when "
+    "the reference gives one."
+)
+"""The grading rules: shown to hand labelers and part of the judge prompt, word for word."""
+
+JUDGE_CORRECT_V2 = Prompt(
+    name="judge-correct-v2",
+    system=(
+        "You grade answers to questions about news articles. You get the question, the "
+        "reference answer and a candidate answer. Decide whether the candidate gives the "
+        "same answer as the reference.\n"
+        f"Rules:\n{ANSWER_RUBRIC}\n"
+        'Reply with JSON only: {"correct": true or false, "reason": "<at most 15 words>"}'
+    ),
+    user="Question: {question}\nReference answer: {gold}\nCandidate answer: {prediction}",
+)
+JUDGE_PROMPTS: dict[str, Prompt] = {p.name: p for p in (JUDGE_CORRECT_V1, JUDGE_CORRECT_V2)}
 
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 

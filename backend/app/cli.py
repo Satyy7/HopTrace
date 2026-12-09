@@ -62,7 +62,14 @@ from app.eval.judge import (
     judge_all,
     stratified_sample,
 )
-from app.eval.labels import LABEL_COUNT, label_items, label_sample, load_labels
+from app.eval.labels import (
+    LABEL_COUNT,
+    LABEL_SETS,
+    LabelSet,
+    label_items,
+    label_sample,
+    load_labels,
+)
 from app.eval.pipelines import (
     DenseInputs,
     StagePendingError,
@@ -831,8 +838,8 @@ def _failures(args: argparse.Namespace) -> int:
     return 0
 
 
-def _labels_path(settings: Settings) -> Path:
-    return settings.data_dir / "labels" / "judge-labels.jsonl"
+def _labels_path(settings: Settings, label_set: LabelSet) -> Path:
+    return settings.data_dir / "labels" / f"judge-labels-{label_set}.jsonl"
 
 
 def _answer_pool(settings: Settings) -> AnswerPool:
@@ -842,20 +849,21 @@ def _answer_pool(settings: Settings) -> AnswerPool:
 
 def _label(args: argparse.Namespace) -> int:
     settings = get_settings()
-    path = _labels_path(settings)
-    sample = label_sample(_answer_pool(settings), args.count)
+    path = _labels_path(settings, args.set)
+    sample = label_sample(_answer_pool(settings), args.set, args.count)
     print(
-        f"{len(sample)} answers the rules could not score; label each against the reference "
-        f"answer (saved after every label to {path}; q stops, running again continues)"
+        f"{len(sample)} answers the rules could not score ({args.set} set); label each "
+        f"against the reference answer by the rules below (saved after every label to "
+        f"{path}; q stops, running again continues)"
     )
     labeled = label_items(sample, path)
     print(f"\nlabeled {labeled} now, {len(load_labels(path))} in total -> {path}")
     return 0
 
 
-def _print_agreement(name: str, result: dict[str, Any] | None) -> None:
+def _print_agreement(name: str, result: dict[str, Any] | None, label_set: str = "") -> None:
     if result is None:
-        print(f"  {name:13} none yet (run: uv run hoptrace label)")
+        print(f"  {name:13} none yet (run: uv run hoptrace label --set {label_set})")
         return
     low, high = result["kappa_ci95"]
     print(
@@ -878,7 +886,8 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
             decided, args.size, cell=lambda i: (i.question_type, pool.decided[i.key][1])
         )
     ]
-    hand = load_labels(_labels_path(settings))
+    labels_path = _labels_path(settings, args.labels)
+    hand = load_labels(labels_path)
     items = list({item.key: item for item, _ in [*rules, *hand]}.values())
     prompt = JUDGE_PROMPTS[args.prompt]
     async with build_gateway(settings) as gateway:
@@ -902,6 +911,8 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
         },
         "kappa_min": KAPPA_MIN,
         "answer_runs": list(pool.runs),
+        "hand_label_set": args.labels,
+        "hand_label_file": labels_path.name,
         "preflight": {str(c): _preflight_dict(r) for c, r in reports.items()},
         "rule_decided": calibration(rules, judged),
         "hand_labels": calibration(hand, judged) if hand else None,
@@ -914,7 +925,7 @@ async def _calibrate(args: argparse.Namespace, settings: Settings) -> int:
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"judge {JUDGE.model} with {prompt.name}; kappa must reach {KAPPA_MIN}")
     _print_agreement("rule-decided", result["rule_decided"])
-    _print_agreement("hand labels", result["hand_labels"])
+    _print_agreement(f"{args.labels} labels", result["hand_labels"], args.labels)
     print(f"  {'passed' if result['passed'] else 'not passed'}; cost ${cost:.6f}")
     print(f"run_id {run_id} -> {path}")
     return 0
@@ -1045,7 +1056,13 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument(
         "--size", type=int, default=300, help="rule-decided answers to judge (default 300)"
     )
-    calibrate.add_argument("--prompt", choices=list(JUDGE_PROMPTS), default="judge-correct-v1")
+    calibrate.add_argument("--prompt", choices=list(JUDGE_PROMPTS), default="judge-correct-v2")
+    calibrate.add_argument(
+        "--labels",
+        choices=LABEL_SETS,
+        default="tune",
+        help="hand-label set to score (default tune; holdout only with a frozen prompt)",
+    )
     calibrate.add_argument(
         "--approve-usd",
         type=float,
@@ -1060,6 +1077,7 @@ def build_parser() -> argparse.ArgumentParser:
     label = sub.add_parser(
         "label", help="hand-label answers the rules cannot score (judge calibration)"
     )
+    label.add_argument("--set", choices=LABEL_SETS, default="tune", help="label set (default tune)")
     label.add_argument(
         "--count",
         type=int,

@@ -7,7 +7,9 @@ import pytest
 
 from app.data.multihop import load_dataset
 from app.eval.judge import (
+    ANSWER_RUBRIC,
     JUDGE_CORRECT_V1,
+    JUDGE_CORRECT_V2,
     JUDGE_PROMPTS,
     Item,
     Judge,
@@ -28,8 +30,14 @@ from app.gateway.models import JUDGE
 def test_judge_prompt_hash_is_pinned() -> None:
     # Runs record this hash; change the text by adding a new version instead.
     assert {name: p.sha256() for name, p in JUDGE_PROMPTS.items()} == {
-        "judge-correct-v1": "4af6f0e72c7f2abd912981c71dd55757cefbac98b5618ddeeb3b99b48eef9a85"
+        "judge-correct-v1": "4af6f0e72c7f2abd912981c71dd55757cefbac98b5618ddeeb3b99b48eef9a85",
+        "judge-correct-v2": "dda3fd53fac06d0af7884e89567211bffc76a80585168444c56ab82e95904384",
     }
+
+
+def test_judge_v2_carries_the_labelers_rubric_word_for_word() -> None:
+    assert ANSWER_RUBRIC in JUDGE_CORRECT_V2.system
+    assert "A bare Yes or No picks no option" in ANSWER_RUBRIC
 
 
 @pytest.mark.parametrize(
