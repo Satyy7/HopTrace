@@ -27,10 +27,14 @@ def test_documents_are_batched_in_order_and_cached(openrouter_api) -> None:
     assert openrouter_api.sent[0]["provider"]["only"] == [EMBEDDER.provider]
 
 
-def test_queries_get_the_model_card_instruction(openrouter_api) -> None:
-    async def scenario() -> np.ndarray:
+def test_queries_get_the_model_card_instruction_and_report_cost(openrouter_api) -> None:
+    async def scenario() -> tuple[tuple[np.ndarray, float], tuple[np.ndarray, float]]:
         async with openrouter_api.gateway() as gateway:
-            return await GatewayEmbedder(gateway).embed_queries(["Who won?"])
+            embedder = GatewayEmbedder(gateway)
+            first = await embedder.embed_queries_with_cost(["Who won?"])
+            return first, await embedder.embed_queries_with_cost(["Who won?"])
 
-    assert asyncio.run(scenario()).shape == (1, QWEN3_DIM)
-    assert openrouter_api.sent[0]["input"] == [qwen3_query("Who won?")]
+    (vectors, cost), (_, cached_cost) = asyncio.run(scenario())
+    assert vectors.shape == (1, QWEN3_DIM)
+    assert cost > 0 and cached_cost == 0.0
+    assert openrouter_api.sent == [{**openrouter_api.sent[0], "input": [qwen3_query("Who won?")]}]

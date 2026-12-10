@@ -56,10 +56,10 @@ class GatewayEmbedder:
         """Embed passages as-is; returns an ``(n, dim)`` float32 array in input order."""
         return (await self._embed(self.document_bodies(texts)))[0]
 
-    async def embed_queries(self, queries: Sequence[str]) -> np.ndarray:
-        """Embed queries with the retrieval instruction; ``(n, dim)`` in input order."""
-        return (await self._embed(self.query_bodies(queries)))[0]
-
     async def embed_queries_with_cost(self, queries: Sequence[str]) -> tuple[np.ndarray, float]:
-        """Like ``embed_queries``, plus what the requests cost (cache hits cost $0)."""
+        """Embed queries with the retrieval instruction, in input order, and price the requests.
+
+        Returns an ``(n, dim)`` array and the requests' cost: cache hits cost $0, or their
+        full price on a replay gateway.
+        """
         return await self._embed(self.query_bodies(queries))

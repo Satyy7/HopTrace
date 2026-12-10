@@ -134,12 +134,19 @@ class Gateway:
         prices: PriceSnapshot,
         concurrency: int = 8,
         run_id: str | None = None,
+        replay: bool = False,
     ) -> None:
-        """Wire the gateway; ``concurrency`` is the maximum number of calls in flight."""
+        """Wire the gateway; ``concurrency`` is the maximum number of calls in flight.
+
+        With ``replay``, calls are served from the cache only (an uncached call raises
+        ``UncachedCallError``) and a cache hit reports the price the response was first paid
+        at, so a replayed run states each query's full cost; the ledger still records $0.
+        """
         if not 1 <= concurrency <= 10:
             raise ValueError("concurrency must be between 1 and 10")
         self._client, self._cache, self._ledger = client, cache, ledger
         self._guard, self._prices, self._run_id = guard, prices, run_id
+        self._replay = replay
         self._semaphore = asyncio.Semaphore(concurrency)
         self._reserved = dict.fromkeys(Category, 0.0)
         self._out_of_credits = False
@@ -201,8 +208,8 @@ class Gateway:
         return self.preflight_run({category: list(bodies)}, approved_usd)[category]
 
     def is_cached(self, body: Mapping[str, Any]) -> bool:
-        """Whether ``body`` would be served from the response cache (free)."""
-        return self._cache.get(request_key(body)) is not None
+        """Whether ``body`` would be answered from the cache (a response or a refusal; free)."""
+        return request_key(body) in self._cache
 
     @contextmanager
     def planning(self) -> Iterator[PlannedCalls]:
@@ -258,7 +265,9 @@ class Gateway:
         self, category: Category, kind: CallKind, body: Mapping[str, Any]
     ) -> CallResult:
         key = request_key(body)
-        if key in self._refused:  # a refusal is not cached on disk; do not send it twice
+        if key not in self._refused and (message := self._cache.refusal(key)) is not None:
+            self._refused[key] = _refusal(message)
+        if key in self._refused:  # never send a refused request again
             raise self._refused[key]
         cached = self._cache.get(key)
         planned = _PLANNING.get()
@@ -269,7 +278,10 @@ class Gateway:
             return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
         if cached is not None:
             self._record(category, kind, body, key, cached, 0.0, "cache", None)
-            return CallResult(cached, 0.0, cache_hit=True, latency_ms=None)
+            cost = self._cost(body, cached)[0] if self._replay else 0.0
+            return CallResult(cached, cost, cache_hit=True, latency_ms=None)
+        if self._replay:
+            raise UncachedCallError(category, kind, body)
 
         if self._out_of_credits:  # it cannot recover mid-run: fail without sending
             raise OutOfCreditsError(_NO_CREDITS)
@@ -285,6 +297,7 @@ class Gateway:
                 latency_ms = (time.perf_counter() - start) * 1000
         except PermissionDeniedError as exc:  # e.g. the provider's content filter (HTTP 403)
             self._refused[key] = exc
+            self._cache.put_refusal(key, body["model"], exc.message)
             raise
         except APIStatusError as exc:
             if exc.status_code != 402:
@@ -368,8 +381,17 @@ class Gateway:
         )
 
 
-def build_gateway(settings: Settings, run_id: str | None = None) -> Gateway:
-    """Create a gateway from settings, using the latest saved price snapshot."""
+def _refusal(message: str) -> PermissionDeniedError:
+    """Rebuild a stored refusal as the error the provider first returned (HTTP 403)."""
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1")
+    return PermissionDeniedError(message, response=httpx2.Response(403, request=request), body=None)
+
+
+def build_gateway(settings: Settings, run_id: str | None = None, replay: bool = False) -> Gateway:
+    """Create a gateway from settings, using the latest saved price snapshot.
+
+    ``replay`` serves calls from the cache only, at their original price (see ``Gateway``).
+    """
     if settings.openrouter_api_key is None:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
     gateway_dir = settings.data_dir / "gateway"
@@ -392,4 +414,5 @@ def build_gateway(settings: Settings, run_id: str | None = None) -> Gateway:
         prices=prices,
         concurrency=settings.concurrency,
         run_id=run_id,
+        replay=replay,
     )

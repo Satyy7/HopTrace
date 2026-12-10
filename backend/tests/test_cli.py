@@ -380,7 +380,7 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     sent: list[dict] = []
     price = {"completion": 1.3e-7}
 
-    def gateway(settings: Settings, run_id: str | None = None) -> Gateway:
+    def gateway(settings: Settings, run_id: str | None = None, replay: bool = False) -> Gateway:
         client = AsyncOpenAI(
             api_key="test",
             base_url="https://openrouter.test/api/v1",
@@ -395,6 +395,7 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
             ledger=Ledger(tmp_path / "ledger.sqlite"),
             guard=BudgetGuard(),
             prices=prices,
+            replay=replay,
         )
 
     monkeypatch.setattr("app.cli.build_gateway", gateway)
@@ -418,6 +419,11 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     assert sent == [] and not (tmp_path / "runs" / "eval").exists()
     price["completion"] = 1.3e-7
 
+    # A replay needs every call cached: refused before a run folder exists.
+    assert main([*eval_args, "--replay"]) == 2
+    assert "--replay re-runs only a fully cached" in capsys.readouterr().err
+    assert sent == [] and not (tmp_path / "runs" / "eval").exists()
+
     assert main(eval_args) == 0
     out = capsys.readouterr().out
     assert len(sent) == 4
@@ -437,6 +443,22 @@ def test_closed_book_eval_preflights_then_runs_through_the_gateway(
     # A rerun is served from the cache: free, and the pre-flight says so.
     assert main([*eval_args, "--dry-run"]) == 0
     assert "4 calls, 4 cached, estimate $0.0000" in capsys.readouterr().out
+
+    # A replay sends nothing and pays nothing, but each row states its full price.
+    assert main([*eval_args, "--replay"]) == 0
+    capsys.readouterr()
+    [replay_dir] = [d for d in (tmp_path / "runs" / "eval").iterdir() if d != run_dir]
+    replayed = [
+        json.loads(x) for x in (replay_dir / "results.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert len(sent) == 4 and [r["cost_usd"] for r in replayed] == [r["cost_usd"] for r in rows]
+    assert all(r["cost_usd"] > 0 for r in replayed)
+    manifest = json.loads((replay_dir / "manifest.json").read_text("utf-8"))
+    assert manifest["cost_basis"].startswith("replay: full price")
+    con = sqlite3.connect(tmp_path / "ledger.sqlite")
+    paid = con.execute("SELECT SUM(cost_usd) FROM calls WHERE run_id = ?", (replay_dir.name,))
+    assert paid.fetchone() == (0.0,)
+    con.close()
 
     # Closed-book runs have no context to diagnose.
     assert main(["failures", run_dir.name]) == 2
@@ -590,6 +612,7 @@ def test_api_embedder_index_and_eval_preflight_then_reuse_the_cache(
     assert manifest["index"]["embedder"] == "qwen/qwen3-embedding-8b"
     assert manifest["index"]["dim"] == 4096
     assert manifest["query_embeddings"]["preflight"]["calls"] == 1
+    assert manifest["query_embeddings"]["cost_usd"] > 0  # batched, so recorded per run
 
     # A headed config is a different index: its chunks are embedded with the article header.
     headed = tmp_path / "dense-qwen3-headers.toml"

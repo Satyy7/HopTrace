@@ -134,6 +134,19 @@ class ModelsDirNotSetError(RuntimeError):
     """A command needs the local models, but HOPTRACE_MODELS_DIR is not set."""
 
 
+class ReplayNotCachedError(RuntimeError):
+    """An eval with --replay needs calls that are not in the response cache."""
+
+
+def _check_replay(replay: bool, reports: Mapping[Category, PreflightReport]) -> None:
+    uncached = sum(r.calls - r.cached_calls for r in reports.values())
+    if replay and uncached:
+        raise ReplayNotCachedError(
+            f"{uncached} calls are not cached; --replay re-runs only a fully cached "
+            "configuration (run it without --replay first)"
+        )
+
+
 _EXPECTED_ERRORS = (
     BudgetError,
     IncomparableRunsError,
@@ -146,6 +159,7 @@ _EXPECTED_ERRORS = (
     IndexNotFoundError,
     ModelsDirNotSetError,
     NotDiagnosableError,
+    ReplayNotCachedError,
     OutOfCreditsError,
     QdrantError,
     RunApprovalRequiredError,
@@ -507,21 +521,26 @@ async def _dense_inputs(
     inputs: RunInputs,
     chunks: Sequence[Chunk],
     embedder: GatewayEmbedder | None,
-) -> tuple[DenseInputs, dict[str, Any]]:
-    """Load the index into Qdrant and embed the split's queries (API embedder if given)."""
+) -> tuple[DenseInputs, dict[str, Any], float | None]:
+    """Load the index into Qdrant and embed the split's queries (API embedder if given).
+
+    Returns the dense inputs, the index manifest and what the query embeddings cost (None
+    for the local embedder).
+    """
     built_from = _index_inputs(settings, config.chunkset, retrieval)
     index = load_index(settings.data_dir / "indexes", index_id(built_from))
     await store.load(index, _metadata(index, chunks, inputs.articles))
     queries = [q.query for q in inputs.queries]
+    cost = None
     if embedder is None:
         vectors = LocalEmbedder(_models_dir(settings)).embed_queries(queries)
     else:
-        vectors = await embedder.embed_queries(queries)
+        vectors, cost = await embedder.embed_queries_with_cost(queries)
     qids = [q.qid for q in inputs.queries]
     collection = collection_name(index.index_id)
     dense = DenseInputs(store, collection, dict(zip(qids, vectors, strict=True)))
     manifest = {"id": index.index_id, **index.manifest["inputs"], "collection": collection}
-    return dense, manifest | {"exact_search": True}
+    return dense, manifest | {"exact_search": True}, cost
 
 
 async def _run_eval(
@@ -542,7 +561,9 @@ async def _run_eval(
         extra: dict[str, Any] = {}
         dense = gateway = tracer = embedder = None
         if paid_stages or api_embedder:
-            gateway = await stack.enter_async_context(build_gateway(settings))
+            gateway = await stack.enter_async_context(build_gateway(settings, replay=args.replay))
+            if args.replay:
+                extra["cost_basis"] = "replay: full price of the cached calls; latency not measured"
         if api_embedder and gateway is not None:
             # Query embeddings are needed to plan reranking and generation, so a dry run of
             # such a config sends them (about $0.001 for the dev split).
@@ -553,15 +574,18 @@ async def _run_eval(
                 approved_usd=args.approve_usd,
             )
             _print_preflight("query embeddings", report)
+            _check_replay(args.replay, {Category.EMBEDDINGS: report})
             extra["query_embeddings"] = {"preflight": _preflight_dict(report)}
             if args.dry_run and not paid_stages:
                 print("dry run: nothing sent")
                 return None
         if isinstance(retrieval, DenseRetrieval):
             store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
-            dense, extra["index"] = await _dense_inputs(
+            dense, extra["index"], query_cost = await _dense_inputs(
                 store, settings, config, retrieval, inputs, chunks, embedder
             )
+            if query_cost is not None:  # batched, so not in any query's row cost
+                extra["query_embeddings"]["cost_usd"] = query_cost
         if generation is not None:
             tracer = build_tracer(settings)
             stack.callback(tracer.close)
@@ -584,6 +608,7 @@ async def _run_eval(
                     report = _preflight_calls(
                         gateway, pending.calls, args.approve_usd, pending.stage, committed
                     )
+                    _check_replay(args.replay, report)
                     committed += sum(r.estimate_usd for r in report.values())
                     extra.setdefault("stages", {})[pending.stage] = {
                         str(c): _preflight_dict(r) for c, r in report.items()
@@ -598,6 +623,7 @@ async def _run_eval(
                     continue
                 break
             reports = _preflight_calls(gateway, calls, args.approve_usd, committed_usd=committed)
+            _check_replay(args.replay, reports)
             if args.dry_run:
                 print("dry run: nothing sent")
                 return None
@@ -1088,6 +1114,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--dry-run", action="store_true", help="print the pre-flight estimate and stop"
+    )
+    run.add_argument(
+        "--replay",
+        action="store_true",
+        help="re-run from the response cache only ($0); rows state each query's full price",
     )
     run.set_defaults(func=_eval)
     index = sub.add_parser(

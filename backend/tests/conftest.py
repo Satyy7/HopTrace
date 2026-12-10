@@ -307,6 +307,7 @@ class FakeOpenRouterAPI:
                 {m: Price(price, 0.0, 0.0, "x") for m in (EMBEDDER.model, *RERANKERS)}
                 | {GENERATOR.model: Price(3e-8, 1.3e-7, 0.0, "alibaba")},
             ),
+            replay=kwargs.get("replay", False),
         )
 
 

@@ -321,6 +321,32 @@ def test_planning_serves_the_cache_and_stops_at_an_uncached_call(
     con.close()
 
 
+def test_replay_serves_the_cache_at_its_original_price_and_sends_nothing(
+    tmp_path: Path, stores: tuple[ResponseCache, Ledger]
+) -> None:
+    fake = FakeOpenRouter(ok(chat_response()))
+    asyncio.run(make_gateway(fake, stores).chat(Category.GENERATION, BODY))  # paid: $5e-7
+    cache, ledger = stores
+    client = AsyncOpenAI(
+        api_key="test",
+        base_url="https://openrouter.test/api/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fake)),
+    )
+    replay = Gateway(
+        client=client, cache=cache, ledger=ledger, guard=BudgetGuard(), prices=PRICES, replay=True
+    )
+    hit = asyncio.run(replay.chat(Category.GENERATION, BODY))
+    assert hit.cache_hit and hit.cost_usd == pytest.approx(5e-7)  # the price first paid
+    other = chat_body(GENERATOR, [{"role": "user", "content": "Capital of Spain?"}], max_tokens=8)
+    with pytest.raises(UncachedCallError):
+        asyncio.run(replay.chat(Category.GENERATION, other))
+    assert len(fake.requests) == 1
+    con = sqlite3.connect(tmp_path / "l.sqlite")
+    rows = con.execute("SELECT cost_usd, cache_hit FROM calls ORDER BY rowid").fetchall()
+    assert rows == [(5e-7, 0), (0.0, 1)]  # the ledger records what was paid
+    con.close()
+
+
 def test_a_refusal_is_not_sent_twice(stores: tuple[ResponseCache, Ledger]) -> None:
     refusal = {"error": {"message": "Output data may contain inappropriate content", "code": 403}}
     fake = FakeOpenRouter(lambda _: (403, refusal, {}))
@@ -337,6 +363,29 @@ def test_a_refusal_is_not_sent_twice(stores: tuple[ResponseCache, Ledger]) -> No
     with pytest.raises(PermissionDeniedError):
         asyncio.run(plan())
     assert len(fake.requests) == 1
+
+    # The refusal is stored with the cache: a new gateway (another process, or a replay)
+    # raises it again without sending, and the pre-flight counts the call as free.
+    cache, ledger = stores
+    for replay in (False, True):
+        client = AsyncOpenAI(
+            api_key="test",
+            base_url="https://openrouter.test/api/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fake)),
+        )
+        fresh = Gateway(
+            client=client,
+            cache=cache,
+            ledger=ledger,
+            guard=BudgetGuard(),
+            prices=PRICES,
+            replay=replay,
+        )
+        with pytest.raises(PermissionDeniedError, match="inappropriate content") as refused:
+            asyncio.run(fresh.chat(Category.GENERATION, BODY))
+        assert refused.value.status_code == 403 and fresh.is_cached(BODY)
+        assert fresh.preflight(Category.GENERATION, [BODY]).cached_calls == 1
+    assert len(fake.requests) == 1 and cache.refusal("missing") is None
 
 
 def test_concurrency_bounds(stores: tuple[ResponseCache, Ledger]) -> None:
