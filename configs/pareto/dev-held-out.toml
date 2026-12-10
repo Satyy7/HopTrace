@@ -1,0 +1,70 @@
+name = "pareto-dev-held-out"
+description = "Every answering system evaluated on dev, scored on the half the router's rules were not written on."
+notes = [
+  "Labels starting with + add one change to the system before: naive RAG, outlet quota, Qwen3, date quota, hybrid.",
+  "The router's lead over hybrid search and over the agent is not statistically significant (Holm p = 0.53).",
+]
+half = "held-out"
+cost_range = [0.082, 0.118]
+accuracy_range = [0.66, 0.88]
+
+[[system]]
+run = "closed-book-judged-20261209T105009Z"
+label = "Closed-book (no retrieval)"
+
+[[system]]
+run = "rag-dense-bge-judged-20261209T105009Z"
+label = "Naive RAG (BGE)"
+offset = [-10, 4.5]
+
+[[system]]
+run = "rag-dense-bge-outlet-quota-judged-20261209T105010Z"
+label = "+ outlet quota"
+offset = [-10, 4.5]
+
+[[system]]
+run = "rag-dense-qwen3-outlet-quota-judged-20261209T112425Z"
+label = "+ Qwen3 embeddings"
+
+[[system]]
+run = "rag-dense-qwen3-outlet-date-quota-judged-20261209T112425Z"
+label = "+ date quota"
+offset = [-10, 4.5]
+
+[[system]]
+run = "rag-dense-qwen3-outlet-date-quota-v2-judged-20261209T112426Z"
+label = "Date quota, prompt v2"
+
+[[system]]
+run = "rag-dense-qwen3-outlet-date-quota-c128-judged-20261209T112426Z"
+label = "Date quota, 128-token chunks"
+offset = [8, -30]
+
+[[system]]
+run = "rag-qwen3-odq-hybrid-judged-20261209T112427Z"
+label = "+ hybrid search"
+offset = [-10, 4.5]
+
+[[system]]
+run = "rag-qwen3-odq-hybrid-cap1-judged-20261209T112427Z"
+label = "Hybrid, 1 chunk per article"
+offset = [10, 22]
+
+[[system]]
+run = "rag-agent-decompose-hybrid-judged-20261209T112428Z"
+label = "Agent, round-robin merge"
+offset = [4, 46]
+
+[[system]]
+run = "rag-agent-decompose-hybrid-lead8-judged-20261209T112428Z"
+label = "Agent"
+
+[[system]]
+run = "rag-agent-decompose-hybrid-lead8-v4-judged-20261209T112429Z"
+label = "Agent with notes"
+offset = [-10, 4.5]
+
+[[system]]
+run = "rag-routed-judged-20261210T050113Z"
+label = "Router"
+offset = [-10, -8]

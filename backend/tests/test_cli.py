@@ -929,6 +929,25 @@ def test_route_composes_a_run_and_reports_how_types_were_routed(
         "lookup": "cheap-1",
         "temporal": "agent-1",
     }
+
+    # The same folders, marked as judged replays, go on the cost and accuracy axes.
+    for name in ("cheap", "agent"):
+        path = runs_dir / "eval" / f"{name}-1" / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest |= {"judged_from": f"{name}-1", "cost_basis": "replay"}
+        path.write_text(json.dumps(manifest | {"split_sha256": "s", "dataset_sha256": {}}), "utf-8")
+    pareto = tmp_path / "pareto.toml"
+    pareto.write_text(
+        'name = "toy"\nhalf = "held-out"\ncost_range = [0, 1]\naccuracy_range = [0, 1]\n'
+        + "".join(f'[[system]]\nrun = "{n}-1"\nlabel = "{n}"\n' for n in ("cheap", "agent")),
+        encoding="utf-8",
+    )
+    assert main(["pareto", str(pareto)]) == 0
+    assert "toy: 4 queries" in capsys.readouterr().out
+    assert main(["pareto", str(pareto), "--export", str(tmp_path / "results")]) == 0
+    assert sorted(p.name for p in (tmp_path / "results").iterdir()) == ["toy.md", "toy.svg"]
+    assert len(list((runs_dir / "pareto").glob("toy-*.json"))) == 2
+
     assert main(["route", str(router), "--runs", "cheap-1"]) == 2
     assert "needs exactly one run of each of: agent, cheap" in capsys.readouterr().err
 

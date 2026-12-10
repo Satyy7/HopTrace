@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 620" width="880" height="620" role="img" aria-labelledby="t d">
+<title id="t">Answer accuracy against API cost</title>
+<desc id="d">dev split, held-out half, n=895. Source: pareto-dev-held-out-20261210T054934Z. On the frontier: Closed-book (no retrieval), + outlet quota, + date quota, + hybrid search, Router.</desc>
+<style>
+  svg { color-scheme: light dark; }
+  text { font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #191919; }
+  .title { font-size: 17px; font-weight: 600; }
+  .quiet { fill: #666666; }
+  .label { paint-order: stroke; stroke: #ffffff; stroke-width: 3; }
+  .leader { stroke: #8a8a8a; }
+  .surface { fill: #ffffff; }
+  .grid { stroke: #e7e7e7; }
+  .axis { stroke: #c2c2c2; }
+  .frontier { fill: #257de0; }
+  .other { fill: #8a8a8a; }
+  .ring { stroke: #ffffff; stroke-width: 2; }
+  .step, .whisker { stroke: #257de0; fill: none; stroke-width: 2; stroke-linejoin: round; }
+  .whisker { stroke-width: 1.5; opacity: 0.55; }
+  @media (prefers-color-scheme: dark) {
+    text { fill: #efefef; }
+    .quiet { fill: #9c9c9c; }
+    .label { stroke: #191919; }
+    .surface { fill: #191919; }
+    .grid { stroke: #303030; }
+    .axis { stroke: #474747; }
+    .frontier { fill: #338ced; }
+    .ring { stroke: #191919; }
+    .step, .whisker { stroke: #338ced; }
+  }
+</style>
+<rect class="surface" width="880" height="620"/>
+<text x="64.0" y="30.0" text-anchor="start" class="title">Answer accuracy against API cost</text>
+<text x="64.0" y="51.0" text-anchor="start" class="quiet">Judged accuracy on MultiHop-RAG (dev split, held-out half, n=895)</text>
+<circle class="frontier" cx="69" cy="74" r="5"/>
+<text x="80.0" y="78.5" text-anchor="start">On the frontier, with 95% interval</text>
+<circle class="other" cx="315" cy="74" r="5"/>
+<text x="326.0" y="78.5" text-anchor="start">Another system is at least as accurate for no more cost</text>
+<path class="grid" d="M64 425.6H856"/>
+<text x="54.0" y="430.1" text-anchor="end" class="quiet">70%</text>
+<path class="grid" d="M64 335.2H856"/>
+<text x="54.0" y="339.7" text-anchor="end" class="quiet">75%</text>
+<path class="grid" d="M64 244.7H856"/>
+<text x="54.0" y="249.2" text-anchor="end" class="quiet">80%</text>
+<path class="grid" d="M64 154.3H856"/>
+<text x="54.0" y="158.8" text-anchor="end" class="quiet">85%</text>
+<path class="axis" d="M64 498H856"/>
+<text x="130.0" y="518.0" text-anchor="middle" class="quiet">$0.085</text>
+<text x="240.0" y="518.0" text-anchor="middle" class="quiet">$0.090</text>
+<text x="350.0" y="518.0" text-anchor="middle" class="quiet">$0.095</text>
+<text x="460.0" y="518.0" text-anchor="middle" class="quiet">$0.100</text>
+<text x="570.0" y="518.0" text-anchor="middle" class="quiet">$0.105</text>
+<text x="680.0" y="518.0" text-anchor="middle" class="quiet">$0.110</text>
+<text x="790.0" y="518.0" text-anchor="middle" class="quiet">$0.115</text>
+<text x="460.0" y="540.0" text-anchor="middle" class="quiet">API list cost per 1,000 queries</text>
+<path class="step" d="M182.5 305.4H201.2V204.3H203.5V186.1H428.7V165.9H856"/>
+<path class="whisker" d="M182.5 355.9V256.9"/>
+<path class="whisker" d="M201.2 250.8V159.8"/>
+<path class="whisker" d="M203.5 230.6V143.7"/>
+<path class="whisker" d="M428.7 210.4V123.4"/>
+<circle class="other ring" cx="183.8" cy="438.8" r="6"><title>Naive RAG (BGE): 0.693, $0.0874 per 1k</title></circle>
+<text x="173.8" y="443.3" text-anchor="end" class="label quiet">Naive RAG (BGE)</text>
+<circle class="other ring" cx="201.9" cy="254.8" r="6"><title>Hybrid, 1 chunk per article: 0.794, $0.0883 per 1k</title></circle>
+<text x="211.9" y="276.8" text-anchor="start" class="label quiet">Hybrid, 1 chunk per article</text>
+<circle class="other ring" cx="209.2" cy="250.8" r="6"><title>+ Qwen3 embeddings: 0.797, $0.0886 per 1k</title></circle>
+<text x="219.2" y="255.3" text-anchor="start" class="label quiet">+ Qwen3 embeddings</text>
+<circle class="other ring" cx="250.5" cy="224.5" r="6"><title>Date quota, prompt v2: 0.811, $0.0905 per 1k</title></circle>
+<text x="260.5" y="229.0" text-anchor="start" class="label quiet">Date quota, prompt v2</text>
+<circle class="other ring" cx="443.8" cy="180.0" r="6"><title>Agent, round-robin merge: 0.836, $0.0993 per 1k</title></circle>
+<path class="leader" d="M443.8 180.0L447.8 214.0"/>
+<text x="447.8" y="226.0" text-anchor="start" class="label quiet">Agent, round-robin merge</text>
+<circle class="other ring" cx="457.7" cy="174.0" r="6"><title>Date quota, 128-token chunks: 0.839, $0.0999 per 1k</title></circle>
+<path class="leader" d="M457.7 174.0L465.7 156.0"/>
+<text x="465.7" y="144.0" text-anchor="start" class="label quiet">Date quota, 128-token chunks</text>
+<circle class="other ring" cx="475.4" cy="184.1" r="6"><title>Agent: 0.834, $0.1007 per 1k</title></circle>
+<text x="485.4" y="188.6" text-anchor="start" class="label quiet">Agent</text>
+<circle class="other ring" cx="756.2" cy="176.0" r="6"><title>Agent with notes: 0.838, $0.1135 per 1k</title></circle>
+<text x="746.2" y="180.5" text-anchor="end" class="label quiet">Agent with notes</text>
+<circle class="frontier ring" cx="182.5" cy="305.4" r="6"><title>+ outlet quota: 0.766, $0.0874 per 1k</title></circle>
+<text x="172.5" y="309.9" text-anchor="end" class="label">+ outlet quota</text>
+<circle class="frontier ring" cx="201.2" cy="204.3" r="6"><title>+ date quota: 0.822, $0.0882 per 1k</title></circle>
+<text x="191.2" y="208.8" text-anchor="end" class="label">+ date quota</text>
+<circle class="frontier ring" cx="203.5" cy="186.1" r="6"><title>+ hybrid search: 0.832, $0.0883 per 1k</title></circle>
+<text x="193.5" y="190.6" text-anchor="end" class="label">+ hybrid search</text>
+<circle class="frontier ring" cx="428.7" cy="165.9" r="6"><title>Router: 0.844, $0.0986 per 1k</title></circle>
+<text x="418.7" y="157.9" text-anchor="end" class="label">Router</text>
+<text x="64.0" y="566.0" text-anchor="start" class="quiet">Outside the plotted range: Closed-book (no retrieval), 49.7% at $0.0046.</text>
+<text x="64.0" y="584.0" text-anchor="start" class="quiet">Labels starting with + add one change to the system before: naive RAG, outlet quota, Qwen3, date quota, hybrid.</text>
+<text x="64.0" y="602.0" text-anchor="start" class="quiet">The router&#x27;s lead over hybrid search and over the agent is not statistically significant (Holm p = 0.53).</text>
+</svg>

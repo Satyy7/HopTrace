@@ -82,6 +82,8 @@ from app.eval.labels import (
     label_sample,
     load_labels,
 )
+from app.eval.pareto import ParetoInputError, load_pareto, pareto_table
+from app.eval.pareto_chart import render_markdown, render_svg
 from app.eval.pipelines import (
     DenseInputs,
     StagePendingError,
@@ -163,6 +165,7 @@ _EXPECTED_ERRORS = (
     NotDiagnosableError,
     ReplayNotCachedError,
     RouteMismatchError,
+    ParetoInputError,
     OutOfCreditsError,
     QdrantError,
     RunApprovalRequiredError,
@@ -839,6 +842,32 @@ def _route(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pareto(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    config = load_pareto(Path(args.config))
+    qids = set(_dev_halves(settings)[config.half]) if config.half else None
+    table = pareto_table(settings.runs_dir, config, qids)
+    print(f"{config.name}: {table['queries']} queries; * on the frontier")
+    for row in table["systems"]:
+        low, high = row["accuracy_ci95"]
+        print(
+            f"  {'*' if row['frontier'] else ' '} {row['label']:30.30} "
+            f"${row['cost_per_1k_usd']:.4f}/1k  {row['accuracy']:.3f} [{low:.3f}, {high:.3f}]"
+        )
+    run_id, path = write_run_artifact(settings.runs_dir, "pareto", config.name, table)
+    if args.export:
+        folder = Path(args.export)
+        folder.mkdir(parents=True, exist_ok=True)
+        for suffix, text in (
+            ("svg", render_svg(config, table, run_id)),
+            ("md", render_markdown(config, table, run_id)),
+        ):
+            (folder / f"{config.name}.{suffix}").write_bytes(text.encode("utf-8"))
+            print(f"wrote {folder / config.name}.{suffix}")
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _holm(args: argparse.Namespace) -> int:
     settings = get_settings()
     result = holm_table(settings.runs_dir, load_family(Path(args.family)))
@@ -1191,6 +1220,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     holm.add_argument("family", help="family TOML, e.g. configs/families/dev-ablations.toml")
     holm.set_defaults(func=_holm)
+    pareto = sub.add_parser(
+        "pareto", help="cost against accuracy for a declared set of judged runs, and the frontier"
+    )
+    pareto.add_argument("config", help="a Pareto TOML, e.g. configs/pareto/dev-held-out.toml")
+    pareto.add_argument(
+        "--export", metavar="DIR", help="also write the chart (SVG) and its table (markdown) here"
+    )
+    pareto.set_defaults(func=_pareto)
     runs = sub.add_parser("runs", help="list eval runs with one metric (reads runs/ via DuckDB)")
     runs.add_argument("--split", choices=[str(s) for s in Split], default=None)
     runs.add_argument("--metric", choices=METRICS, default="doc_complete@10")
