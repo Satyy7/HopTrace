@@ -8,10 +8,14 @@ an exact McNemar p-value. Answers still waiting for the judge count as wrong in
 ``answers``; ``answers_upper`` repeats the test with them counted as correct, so the two
 bracket any verdict the judge could give. p-values are reported uncorrected;
 when many comparisons are read together, that has to be kept in mind.
+
+A comparison can be restricted to one half of the dev split (``halve``): a system whose
+rules were written on the design half is judged on the held-out half.
 """
 
 import json
 from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -76,8 +80,13 @@ def _paired(a: list[float], b: list[float], binary: bool) -> dict[str, Any]:
     return out
 
 
-def compare_runs(dir_a: Path, dir_b: Path) -> dict[str, Any]:
-    """Compare run ``b`` against run ``a`` (positive diff means ``b`` is better)."""
+def compare_runs(
+    dir_a: Path, dir_b: Path, *, half: str | None = None, qids: Collection[str] | None = None
+) -> dict[str, Any]:
+    """Compare run ``b`` against run ``a`` (positive diff means ``b`` is better).
+
+    With ``qids``, only those queries count; ``half`` names them in the result.
+    """
     manifest_a, rows_a = load_run(dir_a)
     manifest_b, rows_b = load_run(dir_b)
     for key in ("split", "split_sha256", "dataset_sha256"):
@@ -88,12 +97,15 @@ def compare_runs(dir_a: Path, dir_b: Path) -> dict[str, Any]:
     pairs = [(ra, by_qid_b[ra["qid"]]) for ra in rows_a if ra["qid"] in by_qid_b]
     if len(pairs) != len(rows_a) or len(pairs) != len(rows_b):
         raise IncomparableRunsError("runs cover different queries")
+    if qids is not None:
+        pairs = [(ra, rb) for ra, rb in pairs if ra["qid"] in qids]
     clean = [(ra, rb) for ra, rb in pairs if ra["error"] is None and rb["error"] is None]
 
     result: dict[str, Any] = {
         "a": manifest_a["run_id"],
         "b": manifest_b["run_id"],
         "split": manifest_a["split"],
+        "half": half,
         "queries": len(pairs),
         "excluded_errors": len(pairs) - len(clean),
         "retrieval": None,

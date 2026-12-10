@@ -10,6 +10,7 @@ from app.data.splits import (
     Split,
     SplitIntegrityError,
     _allocate,
+    halve,
     load_split,
     make_splits,
     type_counts,
@@ -65,6 +66,16 @@ def test_splits_are_disjoint_complete_and_stratified() -> None:
     assert type_counts(queries, splits[Split.TEST]) == {str(t): 12 for t in QueryType}
     assert sum(type_counts(queries, splits[Split.SMOKE]).values()) == 10
     assert all(splits[s] == sorted(splits[s]) for s in Split)
+
+
+def test_halves_are_seeded_stratified_and_cover_the_split() -> None:
+    queries = _queries()
+    dev = make_splits(queries)[Split.DEV]
+    design, held_out = halve(queries, dev)
+    assert sorted(design + held_out) == dev and set(design).isdisjoint(held_out)
+    assert type_counts(queries, design) == type_counts(queries, held_out)  # 28 of each type
+    assert halve(queries[::-1], dev[::-1]) == (design, held_out)
+    assert halve(queries, dev, seed=1)[0] != design
 
 
 def test_splits_ignore_input_order_and_depend_on_seed() -> None:

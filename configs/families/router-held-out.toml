@@ -1,0 +1,17 @@
+name = "router-held-out"
+description = """The question-shape router against the two systems it chooses between, on the half of dev \
+its rules were not written on. Answers are measured on judged copies, with bounds from the parent \
+runs (open answers counted wrong / right)."""
+alpha = 0.05
+
+[[test]]
+label = "router vs single hybrid search"
+compare = "compare-20261210T050122Z"
+metric = "answer_correct"
+bounds = "compare-20261210T050129Z"
+
+[[test]]
+label = "router vs agent on every question"
+compare = "compare-20261210T050135Z"
+metric = "answer_correct"
+bounds = "compare-20261210T050143Z"

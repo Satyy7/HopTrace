@@ -7,6 +7,8 @@
 - **pilot:** 300 dev queries, allocated the same way, drawn with their own seeded generator
   (so adding it changed no other split). Used to compare paid options cheaply before a
   full dev run.
+- **design / held-out halves:** ``halve`` cuts a split in two, stratified by query type, for
+  hand-written rules: they are written on the design half and scored on the other.
 - Each split is a text file of sorted qids. Its SHA-256 lives next to it in
   ``<split>.txt.sha256`` (the only split files under version control), so any change to a
   split is detected on load.
@@ -102,6 +104,27 @@ def make_splits(
         Split.SMOKE: sorted(q.qid for q in smoke),
         Split.PILOT: sorted(q.qid for q in pilot),
     }
+
+
+def halve(
+    queries: list[Query] | tuple[Query, ...], qids: list[str], seed: int = SEED
+) -> tuple[list[str], list[str]]:
+    """Cut ``qids`` into a design and a held-out half, stratified by query type (sorted)."""
+    wanted = set(qids)
+    by_type: dict[str, list[str]] = defaultdict(list)
+    for query in sorted(queries, key=lambda q: q.qid):
+        if query.qid in wanted:
+            by_type[str(query.question_type)].append(query.qid)
+    rng = random.Random(f"{seed}:halves")
+    design: list[str] = []
+    held_out: list[str] = []
+    for query_type in sorted(by_type):
+        members = by_type[query_type]
+        rng.shuffle(members)
+        middle = len(members) // 2
+        design += members[:middle]
+        held_out += members[middle:]
+    return sorted(design), sorted(held_out)
 
 
 def _content(qids: list[str]) -> bytes:

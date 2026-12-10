@@ -81,6 +81,15 @@ def test_errored_queries_are_excluded_from_both_sides(make_run) -> None:
     assert result["retrieval"]["doc_recall@10"]["n"] == 2
 
 
+def test_a_half_compares_only_its_queries(make_run) -> None:
+    weak = make_run(_Fixed(("d-9:000",), correct=False))
+    strong = make_run(_Fixed(("d-0:000", "d-1:000", "d-2:000"), correct=True))
+    kept = [row["qid"] for row in load_run(weak)[1]][:2]
+    result = compare_runs(weak, strong, half="held-out", qids=kept)
+    assert (result["half"], result["queries"], result["answers"]["n"]) == ("held-out", 2, 2)
+    assert compare_runs(weak, strong)["half"] is None
+
+
 def test_runs_on_different_splits_or_queries_are_refused(make_run) -> None:
     base = make_run(_Fixed((), correct=True))
     with pytest.raises(IncomparableRunsError, match="split_sha256"):

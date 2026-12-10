@@ -36,6 +36,7 @@ from app.data.splits import (
     LockedSplitError,
     Split,
     SplitIntegrityError,
+    halve,
     load_split,
     make_splits,
     type_counts,
@@ -89,6 +90,7 @@ from app.eval.pipelines import (
     chunk_metadata,
 )
 from app.eval.report import format_accuracy, render_report, select_runs
+from app.eval.routed import RouteMismatchError, compose, load_router, write_routed_run
 from app.eval.runner import (
     DatasetMismatchError,
     RunInputs,
@@ -160,6 +162,7 @@ _EXPECTED_ERRORS = (
     ModelsDirNotSetError,
     NotDiagnosableError,
     ReplayNotCachedError,
+    RouteMismatchError,
     OutOfCreditsError,
     QdrantError,
     RunApprovalRequiredError,
@@ -785,13 +788,24 @@ def _diff_line(name: str, entry: dict[str, Any]) -> str:
     return line
 
 
+def _dev_halves(settings: Settings) -> dict[str, list[str]]:
+    """Cut dev into the half router rules are written on and the held-out half."""
+    queries = load_dataset(_raw_dir(settings)).queries
+    design, held_out = halve(queries, load_split(Split.DEV, settings.data_dir / "splits"))
+    return {"design": design, "held-out": held_out}
+
+
 def _compare(args: argparse.Namespace) -> int:
     settings = get_settings()
-    result = compare_runs(
-        find_run(settings.runs_dir, args.run_a), find_run(settings.runs_dir, args.run_b)
-    )
+    run_dirs = [find_run(settings.runs_dir, run) for run in (args.run_a, args.run_b)]
+    qids = set(_dev_halves(settings)[args.half]) if args.half else None
+    result = compare_runs(*run_dirs, half=args.half, qids=qids)
+    if args.half and not result["queries"]:
+        print(f"error: the runs have no queries in the {args.half} half of dev", file=sys.stderr)
+        return 2
+    where = f"{result['split']} ({args.half} half)" if args.half else result["split"]
     print(
-        f"{result['b']} vs {result['a']} on {result['split']}: {result['queries']} queries, "
+        f"{result['b']} vs {result['a']} on {where}: {result['queries']} queries, "
         f"{result['excluded_errors']} excluded for errors"
     )
     for name, entry in (result["retrieval"] or {}).items():
@@ -803,6 +817,25 @@ def _compare(args: argparse.Namespace) -> int:
         print(_diff_line("if pending right", result["answers_upper"]))
     run_id, path = write_run_artifact(settings.runs_dir, "compare", "compare", result)
     print(f"run_id {run_id} -> {path}")
+    return 0
+
+
+def _route(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    config_path = Path(args.config)
+    queries = {q.qid: q for q in load_dataset(_raw_dir(settings)).queries}
+    runs = [load_run(find_run(settings.runs_dir, run)) for run in dict.fromkeys(args.runs)]
+    design = set(_dev_halves(settings)["design"])
+    manifest, rows = compose(load_router(config_path), runs, queries, design)
+    for part in ("design", "held-out"):
+        routing = manifest["routing"][part]
+        if not routing["n"]:
+            continue
+        print(f"{part}: {routing['n']} queries, {routing['expected_shape']:.1%} expected shape")
+        for question_type, shapes in routing["shapes_by_type"].items():
+            print(f"  {question_type:17}" + "".join(f" {s} {n:4}" for s, n in shapes.items()))
+    run_id, run_dir = write_routed_run(settings.runs_dir, config_path, (manifest, rows))
+    print(f"run_id {run_id} -> {run_dir}")
     return 0
 
 
@@ -1139,7 +1172,20 @@ def build_parser() -> argparse.ArgumentParser:
     compare = sub.add_parser("compare", help="paired comparison of two eval runs (b vs a)")
     compare.add_argument("run_a", help="baseline run_id (folder name under runs/eval)")
     compare.add_argument("run_b", help="candidate run_id")
+    compare.add_argument(
+        "--half",
+        choices=("design", "held-out"),
+        help="only this half of dev (router rules are written on design, scored on held-out)",
+    )
     compare.set_defaults(func=_compare)
+    route = sub.add_parser(
+        "route", help="compose a routed run from one finished run per route (free)"
+    )
+    route.add_argument("config", help="a router TOML, e.g. configs/routers/rag-routed.toml")
+    route.add_argument(
+        "--runs", nargs="+", required=True, metavar="RUN_ID", help="one eval run per routed config"
+    )
+    route.set_defaults(func=_route)
     holm = sub.add_parser(
         "holm", help="Holm-corrected p-values for a declared family of compare results"
     )

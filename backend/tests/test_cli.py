@@ -857,8 +857,13 @@ def test_compare_and_report_two_toy_runs(
     assert len(list((tmp_path / "runs" / "compare").glob("compare-*.json"))) == 1
     assert main(["compare", random_run, "missing-run"]) == 2
     assert "no eval run 'missing-run'" in capsys.readouterr().err
+    # One query per type: the held-out half has all four and the design half none.
+    assert main(["compare", random_run, oracle, "--half", "held-out"]) == 0
+    assert f"{oracle} vs {random_run} on dev (held-out half): 4 queries" in capsys.readouterr().out
+    assert main(["compare", random_run, oracle, "--half", "design"]) == 2
+    assert "no queries in the design half" in capsys.readouterr().err
 
-    [compare_id] = [p.stem for p in (tmp_path / "runs" / "compare").glob("compare-*.json")]
+    compare_id = min(p.stem for p in (tmp_path / "runs" / "compare").glob("compare-*.json"))
     family = tmp_path / "toy.toml"
     family.write_text(
         f'name = "toy"\n[[test]]\nlabel = "oracle vs random"\ncompare = "{compare_id}"\n'
@@ -879,6 +884,53 @@ def test_compare_and_report_two_toy_runs(
     assert main(["report", "--runs", oracle, random_run]) == 0
     assert main(["report", "--split", "smoke"]) == 2
     assert "no eval runs on split 'smoke'" in capsys.readouterr().err
+
+
+def test_route_composes_a_run_and_reports_how_types_were_routed(
+    toy_raw: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    settings = _settings(HOPTRACE_DATA_DIR=toy_raw.parents[1], HOPTRACE_RUNS_DIR=runs_dir)
+    monkeypatch.setattr("app.cli.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
+    )
+    assert main(["data", "split"]) == 0
+    score = {"verdict": "correct", "decided_by": "rule", "reason": ""}
+    for name in ("cheap", "agent"):
+        run_dir = runs_dir / "eval" / f"{name}-1"
+        run_dir.mkdir(parents=True)
+        manifest = {"run_id": f"{name}-1", "status": "complete", "config": {"name": name}}
+        manifest |= {"split": "dev", "generation": {"context_k": 10}}
+        (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        rows = [
+            {"qid": q.qid, "question_type": str(q.question_type), "answer": name, "error": None}
+            | {"retrieval": None, "answer_score": score, "latency_ms": 1.0, "cost_usd": 0.0}
+            for q in load_dataset(toy_raw).queries
+        ]
+        (run_dir / "results.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+        )
+    router = tmp_path / "router.toml"
+    router.write_text(
+        'name = "routed"\n[routes]\nlookup = "cheap"\ncomparison = "agent"\ntemporal = "agent"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["route", str(router), "--runs", "cheap-1", "agent-1"]) == 0
+    out = capsys.readouterr().out
+    assert "held-out: 4 queries, 100.0% expected shape" in out and "design:" not in out
+    [routed] = (runs_dir / "eval").glob("routed-*")
+    assert json.loads((routed / "manifest.json").read_text("utf-8"))["composed_from"] == {
+        "comparison": "agent-1",
+        "lookup": "cheap-1",
+        "temporal": "agent-1",
+    }
+    assert main(["route", str(router), "--runs", "cheap-1"]) == 2
+    assert "needs exactly one run of each of: agent, cheap" in capsys.readouterr().err
 
 
 def test_diff_line_never_prints_an_underflowed_p_value_as_zero() -> None:

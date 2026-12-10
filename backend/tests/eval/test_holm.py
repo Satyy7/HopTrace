@@ -125,6 +125,10 @@ def test_answer_claims_on_judged_runs_carry_both_bounds(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="parent runs"):
         holm_table(tmp_path, family)
     _write_manifest(tmp_path, "cand-judged", judged_from="cand")
+    halved = tmp_path / "compare" / f"{bounds}.json"
+    halved.write_text(json.dumps(payload | {"half": "held-out"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="covers other queries"):
+        holm_table(tmp_path, family)
     del payload["answers_upper"]
     (tmp_path / "compare" / f"{bounds}.json").write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="no upper bound"):

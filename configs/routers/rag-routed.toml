@@ -1,0 +1,9 @@
+name = "rag-routed"
+description = """Question-shape router (rules on the question text, free): who/which/what questions take \
+one hybrid search, comparison questions take the decomposing agent, and questions about time take the \
+agent with the evidence-notes prompt."""
+
+[routes]
+lookup = "rag-qwen3-odq-hybrid"
+comparison = "rag-agent-decompose-hybrid-lead8"
+temporal = "rag-agent-decompose-hybrid-lead8-v4"

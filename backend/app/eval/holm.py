@@ -101,6 +101,8 @@ def _bounds(runs_dir: Path, compare: dict[str, Any], bounds_id: str) -> dict[str
     for side in ("a", "b"):
         if _parent(runs_dir, compare[side]) != bounds[side]:
             raise ValueError(f"{bounds_id} does not compare the parent runs of {compare['run_id']}")
+    if bounds.get("half") != compare.get("half"):
+        raise ValueError(f"{bounds_id} covers other queries than {compare['run_id']}")
     lower, upper = _entry(bounds, ANSWERS), bounds.get("answers_upper")
     if not upper:
         raise ValueError(f"{bounds_id} has no upper bound; run `hoptrace compare` again")
@@ -124,6 +126,7 @@ def holm_table(runs_dir: Path, family: Family) -> dict[str, Any]:
                 "label": test.label,
                 "compare": test.compare,
                 "split": compare["split"],
+                "half": compare.get("half"),
                 "a": compare["a"],
                 "b": compare["b"],
                 "metric": test.metric,
