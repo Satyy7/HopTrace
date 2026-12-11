@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,7 +31,7 @@ from app.data.chunkset import (
     load_chunks,
 )
 from app.data.download import ChecksumError
-from app.data.multihop import Article, Query, load_dataset, validate
+from app.data.multihop import Query, load_dataset, validate
 from app.data.splits import (
     LockedSplitError,
     Split,
@@ -54,6 +54,13 @@ from app.eval.compare import (
 from app.eval.config import Agent, DenseRetrieval, Generation, RunConfig, load_config
 from app.eval.failures import NotDiagnosableError, diagnose_run
 from app.eval.holm import holm_table, load_family
+from app.eval.indexes import (
+    ModelsDirNotSetError,
+    dense_index_inputs,
+    load_config_index,
+    models_dir,
+    upload_index,
+)
 from app.eval.judge import (
     JUDGE_PROMPTS,
     JUDGED_SPLITS,
@@ -89,7 +96,6 @@ from app.eval.pipelines import (
     StagePendingError,
     UpstreamNotCachedError,
     build_pipeline,
-    chunk_metadata,
 )
 from app.eval.report import format_accuracy, render_report, select_runs
 from app.eval.routed import RouteMismatchError, compose, load_router, write_routed_run
@@ -106,36 +112,42 @@ from app.gateway.client import (
     Gateway,
     OutOfCreditsError,
     RunApprovalRequiredError,
+    UncachedCallError,
     build_gateway,
 )
 from app.gateway.ledger import Ledger
 from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, JUDGE, RERANKERS
 from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
-from app.gateway.tracing import build_tracer
+from app.gateway.tracing import Tracer, build_tracer
 from app.generation.prompts import get_prompt
+from app.live import (
+    LIVE_RUN_ID,
+    ROUTER,
+    SYSTEMS,
+    LiveAnswerer,
+    UnknownSystemError,
+    check_run,
+    load_corpus,
+    recorded_queries,
+    system_of,
+)
 from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 from app.retrieval.bench import run_benchmark, write_artifact
 from app.retrieval.index import (
-    DenseIndex,
     IndexNotFoundError,
     build_index,
     index_exists,
     index_id,
-    index_inputs,
     load_index,
     save_index,
 )
-from app.retrieval.local import EMBEDDER_DIM, EMBEDDER_NAME, LocalEmbedder, LocalReranker
-from app.retrieval.passages import passage_description, passage_texts
+from app.retrieval.local import LocalEmbedder, LocalReranker
+from app.retrieval.passages import passage_texts
 from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
-from app.retrieval.remote import QWEN3_DIM, QWEN3_NAME, QWEN3_REVISION, GatewayEmbedder
+from app.retrieval.remote import QWEN3_NAME, GatewayEmbedder
 
 Status = Literal["OK", "WARN", "FAIL"]
-
-
-class ModelsDirNotSetError(RuntimeError):
-    """A command needs the local models, but HOPTRACE_MODELS_DIR is not set."""
 
 
 class ReplayNotCachedError(RuntimeError):
@@ -170,6 +182,7 @@ _EXPECTED_ERRORS = (
     QdrantError,
     RunApprovalRequiredError,
     SplitIntegrityError,
+    UnknownSystemError,
     UpstreamNotCachedError,
 )
 
@@ -436,20 +449,6 @@ def _generation_manifest(generation: Generation, report: PreflightReport) -> dic
     }
 
 
-def _models_dir(settings: Settings) -> Path:
-    if settings.models_dir is None:
-        raise ModelsDirNotSetError("HOPTRACE_MODELS_DIR is not set; point it at the model cache")
-    return settings.models_dir
-
-
-def _index_inputs(settings: Settings, chunkset: str, retrieval: DenseRetrieval) -> dict[str, Any]:
-    passage = passage_description(retrieval.headers)
-    if retrieval.embedder == QWEN3_NAME:
-        return index_inputs(chunkset, EMBEDDER.model, QWEN3_REVISION, QWEN3_DIM, passage)
-    revision = resolve_snapshot(_models_dir(settings), LOCAL_EMBEDDER).name
-    return index_inputs(chunkset, EMBEDDER_NAME, revision, EMBEDDER_DIM, passage)
-
-
 def _print_preflight(what: str, report: PreflightReport) -> None:
     print(
         f"pre-flight ({what}): {report.calls} calls, {report.cached_calls} cached, "
@@ -511,14 +510,6 @@ def _agent_manifest(agent: Agent) -> dict[str, Any]:
     return manifest
 
 
-def _metadata(
-    index: DenseIndex, chunks: Sequence[Chunk], articles: Mapping[str, Article]
-) -> list[dict[str, str]]:
-    """Each indexed chunk's outlet and UTC publication day, for the Qdrant payload."""
-    metadata = chunk_metadata(chunks, articles)
-    return [metadata[cid] for cid in index.chunk_ids]
-
-
 async def _dense_inputs(
     store: QdrantStore,
     settings: Settings,
@@ -533,13 +524,13 @@ async def _dense_inputs(
     Returns the dense inputs, the index manifest and what the query embeddings cost (None
     for the local embedder).
     """
-    built_from = _index_inputs(settings, config.chunkset, retrieval)
-    index = load_index(settings.data_dir / "indexes", index_id(built_from))
-    await store.load(index, _metadata(index, chunks, inputs.articles))
+    index = await load_config_index(
+        store, settings, config.chunkset, retrieval, chunks, inputs.articles
+    )
     queries = [q.query for q in inputs.queries]
     cost = None
     if embedder is None:
-        vectors = LocalEmbedder(_models_dir(settings)).embed_queries(queries)
+        vectors = LocalEmbedder(models_dir(settings)).embed_queries(queries)
     else:
         vectors, cost = await embedder.embed_queries_with_cost(queries)
     qids = [q.qid for q in inputs.queries]
@@ -688,7 +679,7 @@ def _index(args: argparse.Namespace) -> int:
         print(f"error: {args.config} does not use dense retrieval", file=sys.stderr)
         return 2
     chunks = load_chunks(chunkset_dir(settings.data_dir / "processed", config.chunkset))
-    inputs = _index_inputs(settings, config.chunkset, retrieval)
+    inputs = dense_index_inputs(settings, config.chunkset, retrieval)
     articles = {a.doc_id: a for a in load_dataset(_raw_dir(settings)).articles}
     texts = passage_texts(chunks, articles, retrieval.headers)
     root = settings.data_dir / "indexes"
@@ -707,7 +698,7 @@ def _index(args: argparse.Namespace) -> int:
             return 0
         if not index_exists(root, inputs):
             print(f"embedding {len(chunks)} chunks into {target} (local CPU, one-time)")
-        embedder = LocalEmbedder(_models_dir(settings))
+        embedder = LocalEmbedder(models_dir(settings))
 
         def progress(done: int, total: int) -> None:
             print(f"  {done}/{total} chunks", flush=True)
@@ -717,7 +708,7 @@ def _index(args: argparse.Namespace) -> int:
 
     async def load() -> bool:
         async with QdrantStore(settings.qdrant_url) as store:
-            return await store.load(index, _metadata(index, chunks, articles))
+            return await upload_index(store, index, chunks, articles)
 
     uploaded = asyncio.run(load())
     print(f"{idx}: {'built' if built else 'already built'} at {path}")
@@ -1108,6 +1099,72 @@ async def _apply(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+async def _open_live(
+    stack: AsyncExitStack, settings: Settings, *, replay: bool
+) -> tuple[LiveAnswerer, Callable[[str], str]]:
+    """Open the live systems on ``stack``; also return the config name -> system lookup."""
+    store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
+    gateway = await stack.enter_async_context(
+        build_gateway(settings, run_id=LIVE_RUN_ID, replay=replay)
+    )
+    tracer = build_tracer(settings) if not replay else Tracer(None, None, "replay")
+    stack.callback(tracer.close)
+    corpus = await load_corpus(settings, store)
+    recorded = await recorded_queries(settings, gateway) if replay else None
+    answerer = LiveAnswerer(corpus, gateway, tracer, recorded=recorded)
+    return answerer, lambda config_name: system_of(config_name, corpus)
+
+
+def _ask(args: argparse.Namespace) -> int:
+    async def answer() -> int:
+        async with AsyncExitStack() as stack:
+            answerer, _ = await _open_live(stack, get_settings(), replay=args.replay)
+            cost = 0.0
+            try:
+                async for step in answerer.ask(args.question, args.system):
+                    cost += step.cost_usd
+                    print(f"[{step.name}] {step.latency_ms:.0f} ms, ${step.cost_usd:.6f}")
+                    for key, value in step.data.items():
+                        if key == "sources":
+                            for s in value:
+                                day = s["published_at"][:10]
+                                print(f"  {s['rank']:2}. {s['source']}, {day}: {s['title']}")
+                        elif key != "ranking":
+                            print(f"  {key}: {value}")
+            except UncachedCallError:
+                print(
+                    "error: this question is not recorded; ask it without --replay", file=sys.stderr
+                )
+                return 2
+            print(f"total ${cost:.6f}")
+        return 0
+
+    return asyncio.run(answer())
+
+
+def _live_check(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    manifest, rows = load_run(find_run(settings.runs_dir, args.run_id))
+    questions = {q.qid: q.query for q in load_dataset(_raw_dir(settings)).queries}
+
+    async def check() -> dict[str, Any]:
+        async with AsyncExitStack() as stack:
+            answerer, system_for = await _open_live(stack, settings, replay=True)
+            system = system_for(manifest["config"]["name"])
+            return await check_run(answerer, system, rows, questions, settings.concurrency)
+
+    result = asyncio.run(check())
+    print(
+        f"{args.run_id}: {result['identical']} of {result['questions']} answered identically live"
+    )
+    for qid, keys in list(result["different"].items())[:10]:
+        print(f"  {qid} differs in {', '.join(keys)}")
+    payload = {"eval_run_id": args.run_id, **result}
+    run_id, path = write_run_artifact(settings.runs_dir, "live", "live-check", payload)
+    print(f"run_id {run_id} -> {path}")
+    return 1 if result["different"] else 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -1298,6 +1355,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply.add_argument("--dry-run", action="store_true", help="print the pre-flight and stop")
     apply.set_defaults(func=_judge_apply)
+    ask = sub.add_parser("ask", help="answer any question live, printing each step")
+    ask.add_argument("question")
+    ask.add_argument("--system", choices=[ROUTER, *SYSTEMS], default=ROUTER)
+    ask.add_argument(
+        "--replay", action="store_true", help="recorded questions only: $0, no API call"
+    )
+    ask.set_defaults(func=_ask)
+    live_check = sub.add_parser(
+        "live-check", help="re-answer an eval run with the live system ($0) and count differences"
+    )
+    live_check.add_argument("run_id", help="a run of an offered system, e.g. rag-routed-...")
+    live_check.set_defaults(func=_live_check)
     label = sub.add_parser(
         "label", help="hand-label answers the rules cannot score (judge calibration)"
     )

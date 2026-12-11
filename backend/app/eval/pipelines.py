@@ -2,7 +2,7 @@
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -536,6 +536,22 @@ class AgentPipeline:
         cost = state["cost_usd"] + paid
         return QueryOutput(state["ranking"], state.get("answer"), cost, details)
 
+    async def steps(self, question: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Answer any question live, yielding each graph node's name and result as it ends.
+
+        A result is the node's state update (``cost_usd`` is that step's cost) plus the
+        step's answer notes or content-filter refusal, if any.
+        """
+        start = {"question": question, "cost_usd": 0.0}
+        try:
+            async for update in self._graph.astream(start, stream_mode="updates"):
+                for node, result in update.items():
+                    kept = self._refused.get(question, {}) | self._notes.get(question, {})
+                    extra = {k: v for k, v in kept.items() if k.startswith(node)}
+                    yield node, {**result, **extra}
+        finally:
+            self._ranked.clear()  # memoized for planning; a server would only accumulate them
+
 
 class GeneratingPipeline:
     """Optionally retrieves, then asks the generator for a short answer.
@@ -654,13 +670,14 @@ def bm25_index(
     )
 
 
-def _retriever(
+def build_retriever(
     config: RunConfig,
     chunks: Sequence[Chunk],
     gold: Mapping[str, Sequence[GoldFact]],
     dense: DenseInputs | None,
     articles: Mapping[str, Article] | None,
 ) -> Pipeline | None:
+    """Instantiate the retrieval part of a config (None if it does not retrieve)."""
     match config.retrieval:
         case OracleRetrieval():
             return OraclePipeline(gold, config.retrieval_depth)
@@ -697,23 +714,22 @@ def _retriever(
             return None
 
 
-def _agent_pipeline(
+def build_agent(
     config: RunConfig,
     retriever: Pipeline | None,
     gateway: Gateway | None,
     tracer: Tracer | None,
-    chunks: Sequence[Chunk],
-    articles: Mapping[str, Article] | None,
+    excerpts: Mapping[str, Excerpt] | None,
 ) -> AgentPipeline:
+    """Instantiate the agent a config describes around its dense ``retriever``."""
     agent, generation = config.agent, config.generation
     if agent is None or gateway is None or not isinstance(retriever, DensePipeline):
         raise ValueError(f"{config.name} runs the agent: pass a gateway and dense inputs")
     answerer = checker = None
     if generation is not None:
-        if tracer is None or articles is None:
+        if tracer is None or excerpts is None:
             raise ValueError(f"{config.name} answers with the agent: pass a tracer and articles")
         prompt = get_prompt(generation.prompt)
-        excerpts = excerpts_for(chunks, articles)
         context_k = generation.context_k or 0
         answerer = Answerer(gateway, prompt, generation.max_tokens, context_k, excerpts)
         if (loop := agent.correction) is not None:
@@ -759,7 +775,7 @@ def build_pipeline(
     build the BM25 index); BM25 retrieval needs ``articles``; reranking needs a gateway and
     ``articles``; the agent needs a gateway and dense inputs.
     """
-    retriever = _retriever(config, chunks, gold, dense, articles)
+    retriever = build_retriever(config, chunks, gold, dense, articles)
     if config.rerank is not None and retriever is not None:
         if gateway is None or articles is None:
             raise ValueError(f"{config.name} reranks: pass a gateway and the articles")
@@ -767,7 +783,8 @@ def build_pipeline(
         retriever = RerankPipeline(retriever, gateway, config.rerank, documents)
     generation = config.generation
     if config.agent is not None:
-        return _agent_pipeline(config, retriever, gateway, tracer, chunks, articles)
+        excerpts = excerpts_for(chunks, articles) if articles is not None else None
+        return build_agent(config, retriever, gateway, tracer, excerpts)
     if generation is None:
         if retriever is None:
             raise ValueError(f"{config.name} neither retrieves nor generates")

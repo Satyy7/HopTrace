@@ -507,7 +507,9 @@ def test_index_then_dense_eval_on_toy_data(
     monkeypatch.setattr(
         "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
     )
-    monkeypatch.setattr("app.cli.resolve_snapshot", lambda models_dir, repo: Path("rev-test"))
+    monkeypatch.setattr(
+        "app.eval.indexes.resolve_snapshot", lambda models_dir, repo: Path("rev-test")
+    )
     monkeypatch.setattr("app.cli.LocalEmbedder", lambda models_dir: hash_embedder)
     monkeypatch.setattr(
         "app.cli.QdrantStore",
@@ -750,7 +752,9 @@ def test_rerank_eval_preflights_and_generation_waits_for_cached_reranks(
     monkeypatch.setattr(
         "app.cli.make_splits", partial(make_splits, smoke_size=1, test_fraction=0.0)
     )
-    monkeypatch.setattr("app.cli.resolve_snapshot", lambda models_dir, repo: Path("rev-test"))
+    monkeypatch.setattr(
+        "app.eval.indexes.resolve_snapshot", lambda models_dir, repo: Path("rev-test")
+    )
     monkeypatch.setattr("app.cli.LocalEmbedder", lambda models_dir: hash_embedder)
     monkeypatch.setattr(
         "app.cli.QdrantStore",
