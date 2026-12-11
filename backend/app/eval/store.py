@@ -6,6 +6,7 @@ shows up on the next query, and a deleted one disappears. The results schema is 
 explicitly (not inferred), so runs without answers or errors still have typed columns.
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,32 @@ class RunStore:
             """,
             {"run_id": run_id},
         )
+
+    def samples(self, run_ids: Sequence[str], metric: str) -> dict[str, dict[str, Any]]:
+        """Per run: counts, cost, and the per-query values behind its headline means.
+
+        ``evidence`` holds ``metric`` of each answerable query and ``correct`` whether each
+        answer is (1.0 or 0.0), both in qid order and without queries that errored.
+        """
+        if self._empty:
+            return {}
+        metric = _check_metric(metric)
+        rows = self._rows(
+            f"""
+            select run_id,
+                   count(*) as queries,
+                   count(error) as errors,
+                   sum(cost_usd) as cost_usd,
+                   count(*) filter (answer_score.verdict = 'judge') as pending,
+                   list(retrieval."{metric}" order by qid)
+                       filter (error is null and retrieval is not null) as evidence,
+                   list((answer_score.verdict = 'correct')::double order by qid)
+                       filter (error is null and answer_score is not null) as correct
+            from results where list_contains($run_ids, run_id) group by run_id
+            """,
+            {"run_ids": list(run_ids)},
+        )
+        return {row.pop("run_id"): row for row in rows}
 
     def results(self, run_id: str) -> list[dict[str, Any]]:
         """All per-query rows of one run, in qid order."""

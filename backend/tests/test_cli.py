@@ -7,7 +7,8 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI
 
-from app.cli import _diff_line, main, run_checks
+from app.checks import run_checks
+from app.cli import _diff_line, main
 from app.config import REPO_ROOT, Settings
 from app.data.multihop import load_dataset
 from app.data.splits import make_splits
@@ -26,7 +27,7 @@ from app.retrieval.qdrant import QdrantStore
 @pytest.fixture(autouse=True)
 def _stub_qdrant(monkeypatch: pytest.MonkeyPatch) -> None:
     # The probe itself is tested in test_qdrant_probe.py; here we never touch a real server.
-    monkeypatch.setattr("app.cli.probe_qdrant", lambda url: ("OK", f"Qdrant stub at {url}"))
+    monkeypatch.setattr("app.checks.probe_qdrant", lambda url: ("OK", f"Qdrant stub at {url}"))
 
 
 @pytest.fixture

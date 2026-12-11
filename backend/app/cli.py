@@ -6,20 +6,21 @@ import json
 import ssl
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import httpx2
 import truststore
+import uvicorn
 
 from app.agent.prompts import get_check_prompt, get_decompose_prompt
+from app.api.app import create_app
 from app.artifacts import create_run_dir, write_run_artifact, write_run_text
+from app.checks import run_checks
 from app.config import Settings, get_settings
 from app.data import download
 from app.data.chunking import MAX_TOKENS, Chunk, load_tokenizer, tokenizer_file
@@ -36,7 +37,7 @@ from app.data.splits import (
     LockedSplitError,
     Split,
     SplitIntegrityError,
-    halve,
+    dev_halves,
     load_split,
     make_splits,
     type_counts,
@@ -132,7 +133,6 @@ from app.live import (
     recorded_queries,
     system_of,
 )
-from app.local_models import LOCAL_EMBEDDER, LOCAL_RERANKER, resolve_snapshot
 from app.retrieval.bench import run_benchmark, write_artifact
 from app.retrieval.index import (
     IndexNotFoundError,
@@ -146,8 +146,6 @@ from app.retrieval.local import LocalEmbedder, LocalReranker
 from app.retrieval.passages import passage_texts
 from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
 from app.retrieval.remote import QWEN3_NAME, GatewayEmbedder
-
-Status = Literal["OK", "WARN", "FAIL"]
 
 
 class ReplayNotCachedError(RuntimeError):
@@ -185,54 +183,6 @@ _EXPECTED_ERRORS = (
     UnknownSystemError,
     UpstreamNotCachedError,
 )
-
-
-def probe_qdrant(url: str, timeout: float = 3.0) -> tuple[Status, str]:
-    """Check that Qdrant at ``url`` is ready and report its server version."""
-    base = url.rstrip("/")
-    try:
-        # urlopen raises HTTPError for any non-2xx status, so reaching the next line means ready.
-        urllib.request.urlopen(f"{base}/readyz", timeout=timeout).close()
-        with urllib.request.urlopen(f"{base}/", timeout=timeout) as info:
-            version = json.load(info).get("version", "unknown")
-    except urllib.error.HTTPError as exc:
-        return "FAIL", f"Qdrant at {base} not ready (HTTP {exc.code})"
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        return "FAIL", f"Qdrant unreachable at {base} ({exc}); run: docker compose up -d"
-    return "OK", f"Qdrant {version} ready at {base}"
-
-
-def run_checks(settings: Settings) -> list[tuple[Status, str]]:
-    """Check the local environment and return ``(status, message)`` pairs.
-
-    FAIL means work cannot proceed; WARN means a later step will need it.
-    Secret values are never printed, only whether they are set.
-    """
-    checks: list[tuple[Status, str]] = []
-
-    version = ".".join(map(str, sys.version_info[:3]))
-    checks.append(("OK" if sys.version_info[:2] == (3, 13) else "FAIL", f"Python {version}"))
-
-    if settings.models_dir is None:
-        checks.append(("FAIL", "HOPTRACE_MODELS_DIR is not set"))
-    else:
-        for repo_id in (LOCAL_EMBEDDER, LOCAL_RERANKER):
-            try:
-                snapshot = resolve_snapshot(settings.models_dir, repo_id)
-                checks.append(("OK", f"{repo_id} -> {snapshot}"))
-            except FileNotFoundError as exc:
-                checks.append(("FAIL", str(exc)))
-
-    checks.append(probe_qdrant(settings.qdrant_url))
-
-    for name, value in (
-        ("OPENROUTER_API_KEY", settings.openrouter_api_key),
-        ("LANGSMITH_API_KEY", settings.langsmith_api_key),
-    ):
-        is_set = value is not None and bool(value.get_secret_value())
-        checks.append(("OK" if is_set else "WARN", f"{name} {'set' if is_set else 'not set'}"))
-
-    return checks
 
 
 def _prices(_: argparse.Namespace) -> int:
@@ -782,17 +732,10 @@ def _diff_line(name: str, entry: dict[str, Any]) -> str:
     return line
 
 
-def _dev_halves(settings: Settings) -> dict[str, list[str]]:
-    """Cut dev into the half router rules are written on and the held-out half."""
-    queries = load_dataset(_raw_dir(settings)).queries
-    design, held_out = halve(queries, load_split(Split.DEV, settings.data_dir / "splits"))
-    return {"design": design, "held-out": held_out}
-
-
 def _compare(args: argparse.Namespace) -> int:
     settings = get_settings()
     run_dirs = [find_run(settings.runs_dir, run) for run in (args.run_a, args.run_b)]
-    qids = set(_dev_halves(settings)[args.half]) if args.half else None
+    qids = set(dev_halves(settings.data_dir)[args.half]) if args.half else None
     result = compare_runs(*run_dirs, half=args.half, qids=qids)
     if args.half and not result["queries"]:
         print(f"error: the runs have no queries in the {args.half} half of dev", file=sys.stderr)
@@ -819,7 +762,7 @@ def _route(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
     queries = {q.qid: q for q in load_dataset(_raw_dir(settings)).queries}
     runs = [load_run(find_run(settings.runs_dir, run)) for run in dict.fromkeys(args.runs)]
-    design = set(_dev_halves(settings)["design"])
+    design = set(dev_halves(settings.data_dir)["design"])
     manifest, rows = compose(load_router(config_path), runs, queries, design)
     for part in ("design", "held-out"):
         routing = manifest["routing"][part]
@@ -836,7 +779,7 @@ def _route(args: argparse.Namespace) -> int:
 def _pareto(args: argparse.Namespace) -> int:
     settings = get_settings()
     config = load_pareto(Path(args.config))
-    qids = set(_dev_halves(settings)[config.half]) if config.half else None
+    qids = set(dev_halves(settings.data_dir)[config.half]) if config.half else None
     table = pareto_table(settings.runs_dir, config, qids)
     print(f"{config.name}: {table['queries']} queries; * on the frontier")
     for row in table["systems"]:
@@ -1165,6 +1108,11 @@ def _live_check(args: argparse.Namespace) -> int:
     return 1 if result["different"] else 0
 
 
+def _serve(args: argparse.Namespace) -> int:
+    uvicorn.run(create_app(get_settings()), host="127.0.0.1", port=args.port)
+    return 0
+
+
 def _doctor(_: argparse.Namespace) -> int:
     checks = run_checks(get_settings())
     for status, message in checks:
@@ -1367,6 +1315,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_check.add_argument("run_id", help="a run of an offered system, e.g. rag-routed-...")
     live_check.set_defaults(func=_live_check)
+    serve = sub.add_parser("serve", help="serve stored results over HTTP, on this machine only")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.set_defaults(func=_serve)
     label = sub.add_parser(
         "label", help="hand-label answers the rules cannot score (judge calibration)"
     )

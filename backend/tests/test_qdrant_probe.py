@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from app.cli import probe_qdrant
+from app.checks import probe_qdrant
 
 
 def _serve(ready_status: int) -> Iterator[str]:

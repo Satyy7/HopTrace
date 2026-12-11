@@ -13,6 +13,7 @@ Resampling uses a fixed seed, so a rerun reports the identical interval.
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -36,22 +37,33 @@ class Estimate:
         return {"mean": self.mean, "ci95": [self.low, self.high], "n": self.n}
 
 
-def _bootstrap_means(values: np.ndarray, n_resamples: int, seed: int) -> np.ndarray:
-    """Bootstrap means of each column of ``values`` (queries x metrics).
+@lru_cache(maxsize=16)
+def _resample_counts(n: int, n_resamples: int, seed: int) -> tuple[np.ndarray, ...]:
+    """How often each of ``n`` queries is drawn in each resample, in batches of resamples.
 
-    Each resample draws query indices and applies them as per-query counts, so every column
-    shares the same resamples and the gather is one matrix product per batch.
+    The draws depend on these arguments only, so every interval over ``n`` queries shares
+    them. One query is drawn a handful of times at most, which fits a byte.
     """
     rng = np.random.default_rng(seed)
-    n = values.shape[0]
-    means = np.empty((n_resamples, values.shape[1]))
+    batches = []
     for start in range(0, n_resamples, _CHUNK):
         size = min(_CHUNK, n_resamples - start)
         idx = rng.integers(0, n, size=(size, n))
         flat = (idx + n * np.arange(size)[:, None]).ravel()
         counts = np.bincount(flat, minlength=size * n).reshape(size, n)
-        means[start : start + size] = counts @ values / n
-    return means
+        batches.append(counts.astype(np.uint8))
+    return tuple(batches)
+
+
+def _bootstrap_means(values: np.ndarray, n_resamples: int, seed: int) -> np.ndarray:
+    """Bootstrap means of each column of ``values`` (queries x metrics).
+
+    Resamples are applied as per-query counts, so every column shares the same resamples
+    and the gather is one matrix product per batch.
+    """
+    n = values.shape[0]
+    batches = _resample_counts(n, n_resamples, seed)
+    return np.concatenate([counts.astype(float) @ values / n for counts in batches])
 
 
 def _estimates(values: np.ndarray, n_resamples: int, alpha: float, seed: int) -> list[Estimate]:

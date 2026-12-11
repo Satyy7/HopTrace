@@ -101,11 +101,11 @@ def diagnose(
 
     answer = normalize(row["answer"] or "")
     yes_no = answer[:1] in (["yes"], ["no"])
-    context_tokens = normalize(" ".join(chunk_text[cid] for cid in context))
     abstained = verdict is Verdict.ABSTAINED or (not facts and verdict is Verdict.CORRECT)
-    not_in_context = (
-        bool(answer) and not yes_no and not abstained and not _phrase_in(answer, context_tokens)
-    )
+    not_in_context = False
+    if answer and not yes_no and not abstained:
+        context_tokens = normalize(" ".join(chunk_text[cid] for cid in context))
+        not_in_context = not _phrase_in(answer, context_tokens)
     flags = [
         name
         for name, on in (

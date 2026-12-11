@@ -128,14 +128,27 @@ def toy_raw(make_raw: Callable[[Mutator | None], Path]) -> Path:
     return make_raw(None)
 
 
+def write_tokenizer(folder: Path) -> Path:
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    path = folder / "tokenizer.json"
+    tokenizer.save(str(path))
+    return path
+
+
 @pytest.fixture
 def word_tokenizer_file(tmp_path: Path) -> Path:
     """A tiny tokenizer.json with one token per word or punctuation mark."""
-    tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = Whitespace()
-    path = tmp_path / "tokenizer.json"
-    tokenizer.save(str(path))
-    return path
+    return write_tokenizer(tmp_path)
+
+
+@pytest.fixture(scope="module")
+def toy_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A folder shared by one test module: the toy dataset in ``data/`` and a tokenizer."""
+    root = tmp_path_factory.mktemp("toy")
+    write_raw(root / "data" / "raw" / "multihop-rag", *toy_records())
+    write_tokenizer(root)
+    return root
 
 
 class HashEmbedder:

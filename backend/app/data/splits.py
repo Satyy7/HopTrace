@@ -22,7 +22,7 @@ from collections import defaultdict
 from enum import StrEnum
 from pathlib import Path
 
-from app.data.multihop import Query, QueryType
+from app.data.multihop import Query, QueryType, load_dataset
 
 SEED = 20231206
 TEST_FRACTION = 0.30
@@ -178,6 +178,13 @@ def load_split(split: Split, splits_dir: Path, *, allow_test: bool = False) -> l
     if hashlib.sha256(content).hexdigest() != _recorded_hash(hash_path):
         raise SplitIntegrityError(f"{split}: {path.name} does not match {hash_path.name}")
     return content.decode("utf-8").split()
+
+
+def dev_halves(data_dir: Path) -> dict[str, list[str]]:
+    """Cut dev into the half hand-written rules are designed on and the held-out half."""
+    queries = load_dataset(data_dir / "raw" / "multihop-rag").queries
+    design, held_out = halve(queries, load_split(Split.DEV, data_dir / "splits"))
+    return {"design": design, "held-out": held_out}
 
 
 def type_counts(queries: list[Query] | tuple[Query, ...], qids: list[str]) -> dict[str, int]:

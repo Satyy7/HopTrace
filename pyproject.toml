@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "duckdb>=2.0.1",
+    "fastapi>=0.167.0",
     "fastembed>=0.9.1",
     "langgraph>=1.2.25",
     "langsmith>=0.16.8",
@@ -16,6 +17,7 @@ dependencies = [
     "scipy>=1.18",
     "tokenizers>=0.23.3",
     "truststore>=0.10.5",
+    "uvicorn>=0.56.0",
 ]
 
 [project.scripts]
