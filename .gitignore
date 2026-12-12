@@ -33,6 +33,8 @@ models/
 node_modules/
 .next/
 frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
 
 # OS / editors
 .DS_Store

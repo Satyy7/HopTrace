@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+/* Dark mode follows a class on <html>, set before first paint by the theme script. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * An engineering pad: pale green-grey graph paper, blue-black ink, a ballpoint blue for
+ * the measured trace, a highlighter for results that passed the significance test and
+ * a red pencil for changes that cost accuracy.
+ */
+:root {
+  --paper: #eff4f0;
+  --sheet: #f8fbf8;
+  --grid: #dfe9e2;
+  --grid-major: #d2e0d6;
+  --rule: #c5d3ca;
+  --ink: #18263a;
+  --pencil: #56677a;
+  --faint: #8b98a3;
+  --pen: #2346d0;
+  --gain: #2346d0;
+  --loss: #c0283f;
+  --flat: #8b98a3;
+  --highlight: rgb(243 228 107 / 0.8);
+  --focus: #2346d0;
+}
+
+.dark {
+  --paper: #13202e;
+  --sheet: #182838;
+  --grid: #1a2a3a;
+  --grid-major: #213345;
+  --rule: #2c3f53;
+  --ink: #e3eaf0;
+  --pencil: #9fb0be;
+  --faint: #6f8193;
+  --pen: #8ea6ff;
+  --gain: #6684f2;
+  --loss: #ee5368;
+  --flat: #6b7c8c;
+  --highlight: rgb(233 215 90 / 0.3);
+  --focus: #8ea6ff;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-sheet: var(--sheet);
+  --color-rule: var(--rule);
+  --color-ink: var(--ink);
+  --color-pencil: var(--pencil);
+  --color-faint: var(--faint);
+  --color-pen: var(--pen);
+  --color-gain: var(--gain);
+  --color-loss: var(--loss);
+  --color-flat: var(--flat);
+  --color-highlight: var(--highlight);
+  --font-sans: var(--font-schibsted), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+
+  /* A modular scale (about 1.333) from a 15px body size. */
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.25rem;
+  --text-body: 0.9375rem;
+  --text-body--line-height: 1.5rem;
+  --text-lede: 1.125rem;
+  --text-lede--line-height: 1.7rem;
+  --text-title: 1.375rem;
+  --text-title--line-height: 1.8rem;
+  --text-display: 2.75rem;
+  --text-display--line-height: 3rem;
+}
+
+html {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--paper);
+  /* Graph paper: a 24px grid with a stronger line every fifth square. */
+  background-image:
+    linear-gradient(var(--grid-major) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size:
+    120px 120px,
+    120px 120px,
+    24px 24px,
+    24px 24px;
+  background-attachment: fixed;
+  color: var(--ink);
+  font-feature-settings: "ss01";
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* A highlighter stroke: slightly uneven ends, laid behind the text. */
+.marker {
+  background-image: linear-gradient(
+    100deg,
+    transparent 0.2em,
+    var(--highlight) 0.35em,
+    var(--highlight) calc(100% - 0.4em),
+    transparent calc(100% - 0.15em)
+  );
+  background-repeat: no-repeat;
+  background-size: 100% 78%;
+  background-position: 0 70%;
+  padding: 0 0.4em;
+  margin: 0 -0.4em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* The one moment of motion: the measured trace is drawn once, like a pen across paper. */
+@keyframes draw-trace {
+  from {
+    stroke-dashoffset: var(--trace-length);
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.trace {
+  stroke-dasharray: var(--trace-length);
+  animation: draw-trace 1.4s cubic-bezier(0.65, 0, 0.35, 1) 0.2s both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace {
+    animation: none;
+  }
+}
