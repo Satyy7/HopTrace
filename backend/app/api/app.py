@@ -1,16 +1,26 @@
-"""The HTTP API behind the web UI: stored results, read-only and free.
+"""The HTTP API behind the web UI: stored results, and live questions.
 
-Every number comes from a run folder or the cost ledger. The server is meant for the
-machine it runs on: it listens on the loopback address and answers only requests addressed
-to it, so a web page elsewhere cannot reach it by pointing a host name at 127.0.0.1.
+Results are read-only and free; every number comes from a run folder or the cost ledger.
+Only ``POST /api/ask`` can spend money, within a daily limit. The live systems load in the
+background when the server starts; without them, stored results are served all the same.
+
+The server is meant for the machine it runs on: it listens on the loopback address and
+answers only requests addressed to it, so a web page elsewhere cannot reach it by pointing
+a host name at 127.0.0.1. Nor can one post a question: ``/api/ask`` takes JSON only, which
+a browser does not send to another site without permission, and none is given.
 """
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.api.ask import AskRequest, ask_events, logger
 from app.api.catalog import Catalog, QueryNotFoundError, refuse_test_split
 from app.api.schemas import (
     Health,
@@ -34,7 +44,17 @@ from app.eval.routed import load_router
 from app.eval.runner import DatasetMismatchError
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD
 from app.gateway.ledger import Ledger
-from app.live import CONFIGS, ROUTER, ROUTER_FILE, SYSTEMS
+from app.live import (
+    CONFIGS,
+    LIVE_DAILY_USD,
+    LIVE_RUN_ID,
+    ROUTER,
+    ROUTER_FILE,
+    SYSTEMS,
+    LiveAnswerer,
+    LiveSystems,
+    LiveUnavailableError,
+)
 
 LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 MAX_PAGE = 200
@@ -51,6 +71,7 @@ ERROR_STATUS: dict[type[Exception], int] = {
     NotDiagnosableError: 422,
     ChunksetNotFoundError: 503,
     DatasetMismatchError: 503,
+    LiveUnavailableError: 503,
     SplitIntegrityError: 503,
 }
 
@@ -63,11 +84,14 @@ def _spend(settings: Settings) -> dict[str, Any]:
     ledger = Ledger(settings.data_dir / "gateway" / "ledger.sqlite")
     try:
         spent = ledger.spent_by_category()
+        live_today = ledger.spent_today(LIVE_RUN_ID)
     finally:
         ledger.close()
     return {
         "total_usd": sum(spent.values()),
         "hard_stop_usd": HARD_STOP_USD,
+        "live_today_usd": live_today,
+        "live_daily_limit_usd": LIVE_DAILY_USD,
         "categories": [
             {"category": category, "spent_usd": spent[category], "cap_usd": cap}
             for category, cap in CAPS_USD.items()
@@ -98,9 +122,34 @@ def _systems(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+async def _load(live: LiveSystems) -> None:
+    """Load the live systems ahead of the first question."""
+    try:
+        await live.corpus()
+    except LiveUnavailableError as exc:
+        logger.warning("%s (tried again on the next question)", exc)
+    else:
+        logger.info("Live questions are ready")
+
+
 def create_app(settings: Settings) -> FastAPI:
     """Build the API over the runs and data folders of ``settings``."""
-    app = FastAPI(title="HopTrace", description="Evaluation results of multi-hop RAG systems.")
+    live = LiveSystems(settings)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with live:
+            loading = asyncio.create_task(_load(live))
+            yield
+            loading.cancel()
+            with suppress(asyncio.CancelledError):
+                await loading
+
+    app = FastAPI(
+        title="HopTrace",
+        description="Evaluation results of multi-hop RAG systems, and live questions to them.",
+        lifespan=lifespan,
+    )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
     for error in ERROR_STATUS:
         app.add_exception_handler(error, _error)
@@ -181,5 +230,16 @@ def create_app(settings: Settings) -> FastAPI:
     def systems() -> list[dict[str, Any]]:
         """List the systems that answer live questions and the runs that measured them."""
         return _systems(catalog.summaries())
+
+    async def answerer(request: AskRequest) -> LiveAnswerer:
+        return await live.answerer(replay=request.replay)
+
+    @app.post("/api/ask", response_class=EventSourceResponse)
+    async def ask(
+        request: AskRequest, answerer: Annotated[LiveAnswerer, Depends(answerer)]
+    ) -> AsyncIterator[ServerSentEvent]:
+        """Answer a question live, or from recorded calls for $0, one event per step."""
+        async for event in ask_events(request, answerer):
+            yield event
 
     return app

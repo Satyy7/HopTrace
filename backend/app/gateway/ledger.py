@@ -96,6 +96,12 @@ class Ledger:
             spent[Category(category)] = float(total)
         return spent
 
+    def spent_today(self, run_id: str) -> float:
+        """Return what ``run_id`` has spent since 00:00 UTC."""
+        today = datetime.now(UTC).date().isoformat()
+        query = "SELECT TOTAL(cost_usd) FROM calls WHERE run_id = ? AND ts >= ?"
+        return float(self._conn.execute(query, (run_id, today)).fetchone()[0])
+
     def total_spent(self) -> float:
         """Return cumulative spend across all categories."""
         return sum(self.spent_by_category().values())

@@ -15,7 +15,7 @@ from langsmith.run_helpers import trace
 from openai import APIStatusError, AsyncOpenAI, PermissionDeniedError
 
 from app.config import Settings
-from app.gateway.budget import BudgetGuard, Category
+from app.gateway.budget import BudgetGuard, Category, DailyLimitError
 from app.gateway.cache import ResponseCache, request_key
 from app.gateway.ledger import CallKind, CostSource, Ledger, LedgerEntry
 from app.gateway.models import PROVIDER_NAMES
@@ -60,6 +60,10 @@ class OutOfCreditsError(RuntimeError):
 
 class RunApprovalRequiredError(RuntimeError):
     """A planned run's estimate exceeds $0.25 and no sufficient ``approved_usd`` was given."""
+
+
+class ApiKeyNotSetError(RuntimeError):
+    """OPENROUTER_API_KEY is not set."""
 
 
 class UncachedCallError(RuntimeError):
@@ -135,22 +139,29 @@ class Gateway:
         concurrency: int = 8,
         run_id: str | None = None,
         replay: bool = False,
+        daily_limit_usd: float | None = None,
     ) -> None:
         """Wire the gateway; ``concurrency`` is the maximum number of calls in flight.
 
         With ``replay``, calls are served from the cache only (an uncached call raises
         ``UncachedCallError``) and a cache hit reports the price the response was first paid
         at, so a replayed run states each query's full cost; the ledger still records $0.
+
+        ``daily_limit_usd`` bounds what ``run_id`` may spend per UTC day, across every
+        process that uses that run ID (a paid call beyond it raises ``DailyLimitError``).
         """
+        if daily_limit_usd is not None and run_id is None:
+            raise ValueError("a daily limit needs a run_id to count spend by")
         if not 1 <= concurrency <= 10:
             raise ValueError("concurrency must be between 1 and 10")
         self._client, self._cache, self._ledger = client, cache, ledger
         self._guard, self._prices, self._run_id = guard, prices, run_id
-        self._replay = replay
+        self._replay, self._daily_limit_usd = replay, daily_limit_usd
         self._semaphore = asyncio.Semaphore(concurrency)
         self._reserved = dict.fromkeys(Category, 0.0)
         self._out_of_credits = False
         self._refused: dict[str, PermissionDeniedError] = {}
+        self._in_flight: set[asyncio.Task[CallResult]] = set()
 
     def bind_run(self, run_id: str) -> None:
         """Tag later ledger entries with ``run_id``; runs are created after pre-flight."""
@@ -167,7 +178,8 @@ class Gateway:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the HTTP client, the cache and the ledger."""
+        """Let calls already sent finish, then close the HTTP client, cache and ledger."""
+        await asyncio.gather(*self._in_flight, return_exceptions=True)
         await self._client.close()
         self._cache.close()
         self._ledger.close()
@@ -289,12 +301,35 @@ class Gateway:
         spent = self._ledger.spent_by_category()
         # Count calls already in flight, so concurrent calls cannot jointly overshoot a cap.
         self._guard.check(category, estimate, {c: spent[c] + self._reserved[c] for c in Category})
+        self._check_daily_limit(estimate)
         self._reserved[category] += estimate
         try:
             async with self._semaphore:
-                start = time.perf_counter()
-                response = await self._send(kind, body)
-                latency_ms = (time.perf_counter() - start) * 1000
+                # A caller that gives up must not hide a call that will be billed: the call
+                # finishes on its own and is recorded, and only the caller is cancelled.
+                call = asyncio.create_task(self._send_and_record(category, kind, body, key))
+                self._in_flight.add(call)
+                call.add_done_callback(self._in_flight.discard)
+                return await asyncio.shield(call)
+        finally:
+            self._reserved[category] -= estimate
+
+    def _check_daily_limit(self, estimate: float) -> None:
+        if self._daily_limit_usd is None or self._run_id is None:
+            return
+        spent = self._ledger.spent_today(self._run_id) + sum(self._reserved.values())
+        if spent + estimate > self._daily_limit_usd:
+            raise DailyLimitError(
+                f"{self._run_id}: ${spent:.4f} of today's ${self._daily_limit_usd:.2f} is spent "
+                "and the next call could pass it; the limit resets at 00:00 UTC"
+            )
+
+    async def _send_and_record(
+        self, category: Category, kind: CallKind, body: Mapping[str, Any], key: str
+    ) -> CallResult:
+        start = time.perf_counter()
+        try:
+            response = await self._send(kind, body)
         except PermissionDeniedError as exc:  # e.g. the provider's content filter (HTTP 403)
             self._refused[key] = exc
             self._cache.put_refusal(key, body["model"], exc.message)
@@ -304,9 +339,7 @@ class Gateway:
                 raise
             self._out_of_credits = True
             raise OutOfCreditsError(_NO_CREDITS) from exc
-        finally:
-            self._reserved[category] -= estimate
-
+        latency_ms = (time.perf_counter() - start) * 1000
         cost, source = self._cost(body, response)
         self._record(category, kind, body, key, response, cost, source, latency_ms)
         self._verify(body, response)  # after recording: a violating call was still billed
@@ -387,13 +420,19 @@ def _refusal(message: str) -> PermissionDeniedError:
     return PermissionDeniedError(message, response=httpx2.Response(403, request=request), body=None)
 
 
-def build_gateway(settings: Settings, run_id: str | None = None, replay: bool = False) -> Gateway:
+def build_gateway(
+    settings: Settings,
+    run_id: str | None = None,
+    replay: bool = False,
+    daily_limit_usd: float | None = None,
+) -> Gateway:
     """Create a gateway from settings, using the latest saved price snapshot.
 
-    ``replay`` serves calls from the cache only, at their original price (see ``Gateway``).
+    ``replay`` serves calls from the cache only, at their original price, and
+    ``daily_limit_usd`` bounds what ``run_id`` spends per day (see ``Gateway``).
     """
     if settings.openrouter_api_key is None:
-        raise RuntimeError("OPENROUTER_API_KEY is not set")
+        raise ApiKeyNotSetError("OPENROUTER_API_KEY is not set")
     gateway_dir = settings.data_dir / "gateway"
     approvals = frozenset(
         Category(c.strip()) for c in settings.cap_approvals.split(",") if c.strip()
@@ -415,4 +454,5 @@ def build_gateway(settings: Settings, run_id: str | None = None, replay: bool = 
         concurrency=settings.concurrency,
         run_id=run_id,
         replay=replay,
+        daily_limit_usd=daily_limit_usd,
     )

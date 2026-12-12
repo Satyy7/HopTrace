@@ -150,10 +150,12 @@ class CategorySpend(BaseModel):
 
 
 class Spend(BaseModel):
-    """Everything spent so far, from the cost ledger."""
+    """Everything spent so far, from the cost ledger; ``live_today`` covers live questions."""
 
     total_usd: float
     hard_stop_usd: float
+    live_today_usd: float
+    live_daily_limit_usd: float
     categories: list[CategorySpend]
 
 

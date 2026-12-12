@@ -7,7 +7,7 @@ import ssl
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -120,17 +120,15 @@ from app.gateway.ledger import Ledger
 from app.gateway.models import APPROVED, EMBEDDER, GENERATOR, JUDGE, RERANKERS
 from app.gateway.pricing import PreflightReport, fetch_snapshot
 from app.gateway.smoke import run_smoke
-from app.gateway.tracing import Tracer, build_tracer
+from app.gateway.tracing import build_tracer
 from app.generation.prompts import get_prompt
 from app.live import (
-    LIVE_RUN_ID,
     ROUTER,
     SYSTEMS,
-    LiveAnswerer,
+    LiveSystems,
+    LiveUnavailableError,
     UnknownSystemError,
     check_run,
-    load_corpus,
-    recorded_queries,
     system_of,
 )
 from app.retrieval.bench import run_benchmark, write_artifact
@@ -165,6 +163,7 @@ _EXPECTED_ERRORS = (
     BudgetError,
     IncomparableRunsError,
     JudgeMismatchError,
+    LiveUnavailableError,
     RunNotFoundError,
     ChecksumError,
     ChunksetNotFoundError,
@@ -1042,26 +1041,10 @@ async def _apply(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-async def _open_live(
-    stack: AsyncExitStack, settings: Settings, *, replay: bool
-) -> tuple[LiveAnswerer, Callable[[str], str]]:
-    """Open the live systems on ``stack``; also return the config name -> system lookup."""
-    store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
-    gateway = await stack.enter_async_context(
-        build_gateway(settings, run_id=LIVE_RUN_ID, replay=replay)
-    )
-    tracer = build_tracer(settings) if not replay else Tracer(None, None, "replay")
-    stack.callback(tracer.close)
-    corpus = await load_corpus(settings, store)
-    recorded = await recorded_queries(settings, gateway) if replay else None
-    answerer = LiveAnswerer(corpus, gateway, tracer, recorded=recorded)
-    return answerer, lambda config_name: system_of(config_name, corpus)
-
-
 def _ask(args: argparse.Namespace) -> int:
     async def answer() -> int:
-        async with AsyncExitStack() as stack:
-            answerer, _ = await _open_live(stack, get_settings(), replay=args.replay)
+        async with LiveSystems(get_settings()) as live:
+            answerer = await live.answerer(replay=args.replay)
             cost = 0.0
             try:
                 async for step in answerer.ask(args.question, args.system):
@@ -1091,9 +1074,9 @@ def _live_check(args: argparse.Namespace) -> int:
     questions = {q.qid: q.query for q in load_dataset(_raw_dir(settings)).queries}
 
     async def check() -> dict[str, Any]:
-        async with AsyncExitStack() as stack:
-            answerer, system_for = await _open_live(stack, settings, replay=True)
-            system = system_for(manifest["config"]["name"])
+        async with LiveSystems(settings) as live:
+            system = system_of(manifest["config"]["name"], await live.corpus())
+            answerer = await live.answerer(replay=True)
             return await check_run(answerer, system, rows, questions, settings.concurrency)
 
     result = asyncio.run(check())
@@ -1315,7 +1298,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_check.add_argument("run_id", help="a run of an offered system, e.g. rag-routed-...")
     live_check.set_defaults(func=_live_check)
-    serve = sub.add_parser("serve", help="serve stored results over HTTP, on this machine only")
+    serve = sub.add_parser(
+        "serve", help="serve results and live questions over HTTP, on this machine only"
+    )
     serve.add_argument("--port", type=int, default=8000)
     serve.set_defaults(func=_serve)
     label = sub.add_parser(

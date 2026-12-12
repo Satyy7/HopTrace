@@ -8,7 +8,9 @@ from typing import Any
 
 import httpx2
 import pytest
+from fastapi.testclient import TestClient
 
+from app.api.app import create_app
 from app.cli import main
 from app.config import REPO_ROOT, Settings
 from app.data.multihop import NULL_ANSWER
@@ -22,6 +24,8 @@ from app.live import (
     ROUTER_FILE,
     SYSTEMS,
     LiveAnswerer,
+    LiveSystems,
+    LiveUnavailableError,
     SearchPath,
     Step,
     UnknownSystemError,
@@ -75,11 +79,11 @@ def live(
     monkeypatch.setattr("app.eval.indexes.resolve_snapshot", lambda models, repo: Path("rev"))
     for module in ("app.cli", "app.live"):
         monkeypatch.setattr(f"{module}.LocalEmbedder", lambda models_dir: hash_embedder)
-    monkeypatch.setattr("app.cli.build_gateway", openrouter_api.gateway)
-    monkeypatch.setattr("app.cli.build_tracer", lambda settings: OFF)
-    monkeypatch.setattr("app.cli.QdrantStore", store)
+        monkeypatch.setattr(f"{module}.build_gateway", openrouter_api.gateway)
+        monkeypatch.setattr(f"{module}.build_tracer", lambda settings: OFF)
+        monkeypatch.setattr(f"{module}.QdrantStore", store)
     configs = tmp_path / "configs"
-    monkeypatch.setattr("app.cli.load_corpus", partial(load_corpus, configs_dir=configs))
+    monkeypatch.setattr("app.live.load_corpus", partial(load_corpus, configs_dir=configs))
 
     assert main(["data", "chunk"]) == 0
     assert main(["data", "split"]) == 0
@@ -162,6 +166,60 @@ def test_ask_prints_each_step_and_replays_only_what_was_asked(
     assert main(["ask", "Who was never asked about?", "--replay"]) == 2
     assert "not recorded; ask it without --replay" in capsys.readouterr().err
     assert len(openrouter_api.sent) == sent
+
+
+def test_the_api_answers_live_then_replays_for_free(live, openrouter_api) -> None:
+    settings, configs, _ = live
+    name = SYSTEMS["hybrid"]  # records the dev questions' embeddings
+    assert main(["eval", str(configs / f"{name}.toml"), "--split", "dev"]) == 0
+    question = "Did Wired change its view after the launch?"
+
+    def ask(client: TestClient, **body: Any) -> list[tuple[str, dict[str, Any]]]:
+        response = client.post("/api/ask", json={"question": question} | body)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        blocks = [b.split("\n") for b in response.text.strip().split("\n\n")]
+        return [(e.removeprefix("event: "), json.loads(d[len("data: ") :])) for e, d in blocks]
+
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        events = ask(client)
+        assert [e for e, _ in events] == ["route", "decompose", "retrieve", "answer", "done"]
+        assert events[0][1]["data"]["shape"] == "temporal"
+        assert events[2][1]["data"]["sources"][0]["rank"] == 1
+        total = events[-1][1]
+        assert total["cost_usd"] == pytest.approx(sum(d["cost_usd"] for _, d in events[:-1]))
+
+        sent = len(openrouter_api.sent)
+        replayed = ask(client, replay=True)
+        assert replayed[3][1]["data"] == events[3][1]["data"]
+        assert replayed[-1][1]["replay"] is True
+        assert replayed[-1][1]["cost_usd"] == pytest.approx(total["cost_usd"])
+        # An evaluated question asked live is served from the cache, and costs nothing.
+        evaluated = {"question": "What colour is Delta's logo?", "system": "hybrid"}
+        assert ask(client, **evaluated)[-1][1]["cost_usd"] == 0.0
+        assert len(openrouter_api.sent) == sent
+        name, error = ask(client, question="Who was never asked about?", replay=True)[-1]
+        assert name == "error" and error["code"] == "not_recorded"
+
+
+def test_a_failed_opening_is_reported_and_tried_again(live, monkeypatch, tmp_path: Path) -> None:
+    settings, _, store = live
+    down = QdrantStore("http://qdrant", transport=httpx2.MockTransport(_refuse_connection))
+
+    async def scenario() -> None:
+        async with LiveSystems(settings) as systems:
+            monkeypatch.setattr("app.live.QdrantStore", lambda url: down)
+            with pytest.raises(LiveUnavailableError, match="docker compose up -d"):
+                await systems.corpus()
+            monkeypatch.setattr("app.live.QdrantStore", store)
+            corpora = await asyncio.gather(*(systems.corpus() for _ in range(3)))
+            assert len({id(c) for c in corpora}) == 1  # opened once, then shared
+
+    asyncio.run(scenario())
+
+
+def _refuse_connection(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ConnectError("refused", request=request)
 
 
 def test_every_system_answers_with_sources(live, openrouter_api) -> None:

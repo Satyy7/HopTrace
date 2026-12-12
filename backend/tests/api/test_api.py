@@ -22,6 +22,7 @@ from app.eval.pipelines import QueryOutput
 from app.eval.runner import load_run_inputs, run_eval
 from app.gateway.budget import CAPS_USD, HARD_STOP_USD
 from app.gateway.ledger import Ledger, LedgerEntry
+from app.live import LIVE_DAILY_USD, LIVE_RUN_ID
 
 RAG = "rag-judged-20260101T000000Z"
 BASE = "base-20260101T000001Z"
@@ -242,9 +243,12 @@ def test_newest_tables_are_served_without_any_on_the_test_split(
 def test_spend_comes_from_the_ledger(client: TestClient, settings: Settings) -> None:
     ledger = Ledger(settings.data_dir / "gateway" / "ledger.sqlite")
     ledger.record(LedgerEntry("judge", "chat", "m", "h", 0.25, "reported", False))
+    live = LedgerEntry("judge", "chat", "m", "h", 0.01, "reported", False, run_id=LIVE_RUN_ID)
+    ledger.record(live)
     ledger.close()
     body = _get(client, "/api/spend")
-    assert (body["total_usd"], body["hard_stop_usd"]) == (0.25, HARD_STOP_USD)
+    assert (body["total_usd"], body["hard_stop_usd"]) == (0.26, HARD_STOP_USD)
+    assert (body["live_today_usd"], body["live_daily_limit_usd"]) == (0.01, LIVE_DAILY_USD)
     assert {c["category"]: c["cap_usd"] for c in body["categories"]} == {
         str(category): cap for category, cap in CAPS_USD.items()
     }

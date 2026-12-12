@@ -8,15 +8,17 @@ names (see ``app.agent.router``).
 A ``Corpus`` holds what does not depend on the gateway (chunks, articles, search indexes)
 and is loaded once. ``LiveAnswerer`` ties it to a gateway: a normal one answers anything
 and pays for what is not cached; a replay gateway answers recorded questions only, offline
-and for $0, and reports what each step cost when it was first paid for.
+and for $0, and reports what each step cost when it was first paid for. ``LiveSystems``
+opens both over one corpus. Live questions share one daily spending limit, however they
+are asked.
 """
 
 import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -30,7 +32,7 @@ from app.data.multihop import NULL_ANSWER, load_dataset
 from app.data.splits import Split, load_split
 from app.eval.answers import is_abstention
 from app.eval.config import DenseRetrieval, RunConfig, load_config
-from app.eval.indexes import load_config_index, models_dir
+from app.eval.indexes import ModelsDirNotSetError, load_config_index, models_dir
 from app.eval.pipelines import (
     Answerer,
     DenseInputs,
@@ -40,11 +42,11 @@ from app.eval.pipelines import (
     excerpts_for,
 )
 from app.eval.routed import RouterConfig, load_router
-from app.gateway.client import Gateway
-from app.gateway.tracing import Tracer
+from app.gateway.client import ApiKeyNotSetError, Gateway, UncachedCallError, build_gateway
+from app.gateway.tracing import Tracer, build_tracer
 from app.generation.prompts import Excerpt, get_prompt
 from app.retrieval.local import LocalEmbedder
-from app.retrieval.qdrant import QdrantStore, collection_name
+from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
 from app.retrieval.remote import QWEN3_NAME, GatewayEmbedder
 
 CONFIGS = REPO_ROOT / "configs"
@@ -57,9 +59,14 @@ SYSTEMS = {
     "naive": "rag-dense-bge",
 }
 LIVE_RUN_ID = "live"  # the ledger's run ID for live questions
+LIVE_DAILY_USD = 0.10  # about 900 new questions
 
 StepName = Literal["route", "decompose", "retrieve", "answer"]
 Embed = Callable[[str], Awaitable[tuple[np.ndarray, float]]]
+
+
+class LiveUnavailableError(RuntimeError):
+    """Live questions need something that is missing or not running."""
 
 
 class UnknownSystemError(ValueError):
@@ -298,6 +305,75 @@ class LiveAnswerer:
             task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await task
+
+
+class LiveSystems:
+    """The live systems of one process: opened on first use, then kept open.
+
+    A failed opening (Qdrant not running, say) is reported and tried again on the next use.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        """Open nothing yet."""
+        self._settings = settings
+        self._lock = asyncio.Lock()
+        self._open: tuple[Corpus, dict[bool, LiveAnswerer]] | None = None
+        self._stack = AsyncExitStack()
+
+    async def __aenter__(self) -> "LiveSystems":
+        """Use as an async context manager."""
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        """Close everything that was opened."""
+        await self._stack.aclose()
+
+    async def _load(self) -> tuple[Corpus, dict[bool, LiveAnswerer]]:
+        settings = self._settings
+        async with AsyncExitStack() as stack:
+            store = await stack.enter_async_context(QdrantStore(settings.qdrant_url))
+            paid = await stack.enter_async_context(
+                build_gateway(settings, run_id=LIVE_RUN_ID, daily_limit_usd=LIVE_DAILY_USD)
+            )
+            free = await stack.enter_async_context(
+                build_gateway(settings, run_id=LIVE_RUN_ID, replay=True)
+            )
+            tracer = build_tracer(settings)
+            stack.callback(tracer.close)
+            corpus = await load_corpus(settings, store)
+            try:
+                recorded = await recorded_queries(settings, free)
+            except UncachedCallError:  # no eval has recorded them here
+                recorded = RecordedQueries()
+            cached = replace(recorded, cost_each=0.0)  # a live question pays only for new calls
+            answerers = {
+                False: LiveAnswerer(corpus, paid, tracer, recorded=cached),
+                True: LiveAnswerer(corpus, free, Tracer(None, None, "replay"), recorded=recorded),
+            }
+            self._stack = stack.pop_all()
+        return corpus, answerers
+
+    async def _opened(self) -> tuple[Corpus, dict[bool, LiveAnswerer]]:
+        async with self._lock:
+            if self._open is None:
+                try:
+                    self._open = await self._load()
+                except (
+                    ApiKeyNotSetError,
+                    FileNotFoundError,  # a chunk set, index, model or price snapshot
+                    ModelsDirNotSetError,
+                    QdrantError,
+                ) as exc:
+                    raise LiveUnavailableError(f"cannot answer live questions: {exc}") from exc
+            return self._open
+
+    async def corpus(self) -> Corpus:
+        """Return the loaded corpus."""
+        return (await self._opened())[0]
+
+    async def answerer(self, *, replay: bool) -> LiveAnswerer:
+        """Return the systems; with ``replay`` they answer from the cache only, for $0."""
+        return (await self._opened())[1][replay]
 
 
 def system_of(config_name: str, corpus: Corpus, systems: Mapping[str, str] = SYSTEMS) -> str:

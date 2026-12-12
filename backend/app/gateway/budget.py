@@ -49,6 +49,10 @@ class CapApprovalRequiredError(BudgetError):
     """The call would take its category to 80% of the cap or beyond, which needs approval."""
 
 
+class DailyLimitError(BudgetError):
+    """The call would take a run's spend today past its daily limit."""
+
+
 @dataclass(frozen=True)
 class BudgetGuard:
     """Decide, before a call is made, whether its estimated cost is allowed.

@@ -9,7 +9,14 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI, BadRequestError, PermissionDeniedError
 
-from app.gateway.budget import CAPS_USD, BudgetGuard, Category, CategoryCapError, HardStopError
+from app.gateway.budget import (
+    CAPS_USD,
+    BudgetGuard,
+    Category,
+    CategoryCapError,
+    DailyLimitError,
+    HardStopError,
+)
 from app.gateway.cache import ResponseCache
 from app.gateway.client import (
     Gateway,
@@ -20,7 +27,7 @@ from app.gateway.client import (
     UncachedCallError,
     provider_matches,
 )
-from app.gateway.ledger import Ledger
+from app.gateway.ledger import Ledger, LedgerEntry
 from app.gateway.models import EMBEDDER, GENERATOR, chat_body, embedding_body
 from app.gateway.pricing import Price, PriceSnapshot
 
@@ -90,6 +97,7 @@ def make_gateway(
     stores: tuple[ResponseCache, Ledger],
     guard: BudgetGuard | None = None,
     prices: PriceSnapshot = PRICES,
+    **options: Any,
 ) -> Gateway:
     client = AsyncOpenAI(
         api_key="test",
@@ -99,7 +107,12 @@ def make_gateway(
     )
     cache, ledger = stores
     return Gateway(
-        client=client, cache=cache, ledger=ledger, guard=guard or BudgetGuard(), prices=prices
+        client=client,
+        cache=cache,
+        ledger=ledger,
+        guard=guard or BudgetGuard(),
+        prices=prices,
+        **options,
     )
 
 
@@ -205,6 +218,63 @@ def test_concurrent_calls_cannot_jointly_overshoot_a_cap(
     outcomes = asyncio.run(run_all())
     assert sum(isinstance(o, CategoryCapError) for o in outcomes) == 1
     assert len(fake.requests) == 2
+
+
+def _spend(cost: float, run_id: str, ts: str = "") -> LedgerEntry:
+    return LedgerEntry(
+        Category.DEBUG, "chat", "m", "h", cost, "reported", False, run_id=run_id, ts=ts
+    )
+
+
+def test_a_daily_limit_counts_this_run_today_and_calls_in_flight(
+    stores: tuple[ResponseCache, Ledger],
+) -> None:
+    _, ledger = stores
+    ledger.record(_spend(0.3, "live", ts="2020-01-01T10:00:00+00:00"))  # another day
+    ledger.record(_spend(0.3, "eval"))  # another run
+    ledger.record(_spend(0.05, "live"))
+    # Each call is estimated at ~$0.10, so one fits under $0.20 and two together do not.
+    prices = PriceSnapshot("t", {GENERATOR.model: Price(0.0, 1e-3, 0.0, "alibaba")})
+    fake = FakeOpenRouter(ok(chat_response(usage={"cost": 0.1})))
+    gw = make_gateway(fake, stores, prices=prices, run_id="live", daily_limit_usd=0.20)
+    bodies = [
+        chat_body(GENERATOR, [{"role": "user", "content": f"q{i}"}], max_tokens=100)
+        for i in range(2)
+    ]
+
+    async def run_all() -> list[Any]:
+        calls = [gw.chat(Category.DEBUG, b) for b in bodies]
+        return await asyncio.gather(*calls, return_exceptions=True)
+
+    first, second = asyncio.run(run_all())
+    assert first.cost_usd == 0.1 and len(fake.requests) == 1
+    assert isinstance(second, DailyLimitError) and "resets at 00:00 UTC" in str(second)
+    # What is cached still answers once the day's money is gone.
+    assert asyncio.run(gw.chat(Category.DEBUG, bodies[0])).cache_hit
+
+
+def test_a_daily_limit_needs_a_run(stores: tuple[ResponseCache, Ledger]) -> None:
+    with pytest.raises(ValueError, match="needs a run_id"):
+        make_gateway(FakeOpenRouter(ok({})), stores, daily_limit_usd=0.1)
+
+
+def test_a_call_already_sent_is_recorded_when_its_caller_gives_up(tmp_path: Path) -> None:
+    stores = ResponseCache(tmp_path / "c.sqlite"), Ledger(tmp_path / "l.sqlite")
+    fake = FakeOpenRouter(ok(chat_response()))
+
+    async def scenario() -> None:
+        async with make_gateway(fake, stores) as gw:
+            caller = asyncio.create_task(gw.chat(Category.DEBUG, BODY))
+            while not fake.requests:
+                await asyncio.sleep(0)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+    asyncio.run(scenario())  # closing the gateway waits for the call
+    reopened = Ledger(tmp_path / "l.sqlite")
+    assert reopened.total_spent() == pytest.approx(5e-7)
+    reopened.close()
 
 
 def test_rate_limit_is_retried(stores: tuple[ResponseCache, Ledger]) -> None:
