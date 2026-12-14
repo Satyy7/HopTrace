@@ -54,10 +54,8 @@ function tracePath(anchors: Anchor[]): string {
 export function Climb({ rungs }: { rungs: Rung[] }) {
   const figure = useRef<HTMLDivElement>(null);
   const plots = useRef<(HTMLDivElement | null)[]>([]);
-  const trace = useRef<SVGPathElement>(null);
   const [anchors, setAnchors] = useState<Anchor[]>([]);
   const [frame, setFrame] = useState<Frame | null>(null);
-  const [length, setLength] = useState<number | null>(null);
   const [low, high] = domainOf(rungs);
   const scale = (v: number) => (v - low) / (high - low);
   const ticks = tenths(low, high);
@@ -91,12 +89,6 @@ export function Climb({ rungs }: { rungs: Rung[] }) {
     // The scale is derived from rungs, so rungs alone decide when to measure again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rungs]);
-
-  useLayoutEffect(() => {
-    if (trace.current && length === null && anchors.length) {
-      setLength(trace.current.getTotalLength());
-    }
-  }, [anchors, length]);
 
   return (
     <div ref={figure} className="relative">
@@ -132,15 +124,11 @@ export function Climb({ rungs }: { rungs: Rung[] }) {
           ))}
         {anchors.length === rungs.length && (
           <path
-            ref={trace}
             d={tracePath(anchors)}
-            className={cn("fill-none stroke-pen", length !== null && "trace")}
+            pathLength={1}
+            className="trace fill-none stroke-pen"
             strokeWidth={2.5}
             strokeLinecap="round"
-            style={{
-              ["--trace-length" as string]: length ?? 0,
-              opacity: length === null ? 0 : 1,
-            }}
           />
         )}
       </svg>

@@ -49,3 +49,8 @@ export function day(iso: string): string {
     timeZone: "UTC",
   });
 }
+
+/** A cost per 1,000 questions, to a hundredth of a cent: "$0.0874". */
+export function usdPer1k(amount: number): string {
+  return `$${amount.toFixed(4)}`;
+}

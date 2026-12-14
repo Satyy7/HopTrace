@@ -122,9 +122,10 @@ body {
 }
 
 /* The one moment of motion: the measured trace is drawn once, like a pen across paper. */
+/* Paths drawn this way set pathLength="1", so the dash covers the line at any size. */
 @keyframes draw-trace {
   from {
-    stroke-dashoffset: var(--trace-length);
+    stroke-dashoffset: 1;
   }
   to {
     stroke-dashoffset: 0;
@@ -132,7 +133,7 @@ body {
 }
 
 .trace {
-  stroke-dasharray: var(--trace-length);
+  stroke-dasharray: 1;
   animation: draw-trace 1.4s cubic-bezier(0.65, 0, 0.35, 1) 0.2s both;
 }
 
