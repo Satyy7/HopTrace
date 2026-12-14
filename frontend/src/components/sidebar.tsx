@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 const PAGES = [
   { href: "/", label: "Overview" },
   { href: "/ablations", label: "Ablations" },
+  { href: "/playground", label: "Playground" },
 ];
 
 /** Three hops between documents: the mark beside the name. */
