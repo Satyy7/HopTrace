@@ -7,6 +7,9 @@ import type { HolmFamily, ParetoTable } from "@/lib/artifacts";
 
 export type RunSummary = components["schemas"]["RunSummary"];
 export type Spend = components["schemas"]["Spend"];
+export type SystemInfo = components["schemas"]["SystemInfo"];
+export type QueryRow = components["schemas"]["QueryRow"];
+export type QueryPage = components["schemas"]["QueryPage"];
 
 /** What to do when the web server cannot reach the API at all. */
 const UNREACHABLE =
@@ -60,5 +63,22 @@ export function useSpend() {
     queryKey: ["spend"],
     queryFn: () => getJson<Spend>("/api/spend"),
     refetchInterval: 30_000,
+  });
+}
+
+/** The systems that answer live questions, and the runs that measured them. */
+export function useSystems() {
+  return useQuery({ queryKey: ["systems"], queryFn: () => getJson<SystemInfo[]>("/api/systems") });
+}
+
+/** A page of one question type from a run; `enabled` waits until the run is known. */
+export function useRunQuestions(runId: string | null | undefined, questionType: string, limit = 40) {
+  return useQuery({
+    queryKey: ["queries", runId, questionType, limit],
+    queryFn: () =>
+      getJson<QueryPage>(
+        `/api/runs/${runId}/queries?question_type=${questionType}&limit=${limit}`,
+      ),
+    enabled: Boolean(runId),
   });
 }

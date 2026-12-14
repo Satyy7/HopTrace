@@ -7,6 +7,9 @@ const apiUrl = process.env.HOPTRACE_API_URL ?? "http://127.0.0.1:8000";
 
 const config: NextConfig = {
   devIndicators: false,
+  // Compression holds server-sent events back until a stream ends, and a loopback server
+  // gains nothing from it.
+  compress: false,
   // Stop `next dev` from writing AGENTS.md into the project.
   agentRules: false,
   experimental: { agentUpgrade: false },

@@ -34,3 +34,18 @@ export function usd(amount: number): string {
 export function count(n: number): string {
   return n.toLocaleString("en-US");
 }
+
+/** A duration: milliseconds below a second, else seconds with one decimal. */
+export function duration(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+/** A publication date as "4 Oct 2023". */
+export function day(iso: string): string {
+  return new Date(iso).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
