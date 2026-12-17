@@ -208,6 +208,7 @@ def test_failures_and_compare_return_the_analysis(client: TestClient, settings: 
         ("/api/runs/gone-20260101T000000Z", 404, "no eval run"),
         (f"/api/runs/{RAG}/queries/q-0", 404, "no question q-0"),
         ("/api/pareto", 404, "hoptrace pareto"),
+        ("/api/steps", 404, "hoptrace step-profile"),
         ("/api/runs/..%5C..%5Cdata", 422, "pattern"),
         ("/api/compare?a=../x&b=y", 422, "pattern"),
         (f"/api/runs/{RAG}/queries?limit=201", 422, "200"),

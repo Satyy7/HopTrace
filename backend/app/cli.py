@@ -144,6 +144,7 @@ from app.retrieval.local import LocalEmbedder, LocalReranker
 from app.retrieval.passages import passage_texts
 from app.retrieval.qdrant import QdrantError, QdrantStore, collection_name
 from app.retrieval.remote import QWEN3_NAME, GatewayEmbedder
+from app.step_profile import profile
 
 
 class ReplayNotCachedError(RuntimeError):
@@ -1091,6 +1092,32 @@ def _live_check(args: argparse.Namespace) -> int:
     return 1 if result["different"] else 0
 
 
+def _step_profile(_: argparse.Namespace) -> int:
+    settings = get_settings()
+    qids = set(load_split(Split.DEV, settings.data_dir / "splits"))
+    questions = [q.query for q in load_dataset(_raw_dir(settings)).queries if q.qid in qids]
+
+    async def replay() -> list[dict[str, Any]]:
+        async with LiveSystems(settings) as live:
+            answerer = await live.answerer(replay=True)
+            configs = {ROUTER: (await live.corpus()).router.name, **SYSTEMS}
+            return await profile(answerer, configs, questions, lambda s: print(f"replaying {s}"))
+
+    profiles = asyncio.run(replay())
+    for p in profiles:
+        print(f"{p['system']}: ${p['cost_per_1k_usd']:.4f} per 1,000 questions")
+        for step in p["steps"]:
+            model = f"{step['model_ms']['p50']:.0f} ms" if step["model_ms"] else "not timed"
+            print(
+                f"  {step['step']:<10} {step['questions']:>5} questions, models {model}, "
+                f"rest {step['local_ms']['p50']:.0f} ms, ${step['cost_per_1k_usd']:.4f}"
+            )
+    payload = {"split": str(Split.DEV), "questions": len(questions), "systems": profiles}
+    run_id, path = write_run_artifact(settings.runs_dir, "steps", "step-profile", payload)
+    print(f"run_id {run_id} -> {path}")
+    return 0
+
+
 def _serve(args: argparse.Namespace) -> int:
     uvicorn.run(create_app(get_settings()), host="127.0.0.1", port=args.port)
     return 0
@@ -1298,6 +1325,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_check.add_argument("run_id", help="a run of an offered system, e.g. rag-routed-...")
     live_check.set_defaults(func=_live_check)
+    step_profile = sub.add_parser(
+        "step-profile", help="replay the dev questions ($0) and report time and cost per step"
+    )
+    step_profile.set_defaults(func=_step_profile)
     serve = sub.add_parser(
         "serve", help="serve results and live questions over HTTP, on this machine only"
     )

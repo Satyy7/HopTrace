@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import numpy as np
+from langsmith.run_trees import RunTree
 from openai import PermissionDeniedError
 
 from app.agent.router import Shape, classify
@@ -43,6 +44,8 @@ from app.eval.pipelines import (
 )
 from app.eval.routed import RouterConfig, load_router
 from app.gateway.client import ApiKeyNotSetError, Gateway, UncachedCallError, build_gateway
+from app.gateway.models import EMBEDDER
+from app.gateway.recording import ModelCall, current_calls, recording
 from app.gateway.tracing import Tracer, build_tracer
 from app.generation.prompts import Excerpt, get_prompt
 from app.retrieval.local import LocalEmbedder
@@ -60,6 +63,7 @@ SYSTEMS = {
 }
 LIVE_RUN_ID = "live"  # the ledger's run ID for live questions
 LIVE_DAILY_USD = 0.10  # about 900 new questions
+TRACE_LINK_SECONDS = 5.0  # how long to wait for LangSmith to say where a trace is
 
 StepName = Literal["route", "decompose", "retrieve", "answer"]
 Embed = Callable[[str], Awaitable[tuple[np.ndarray, float]]]
@@ -75,12 +79,16 @@ class UnknownSystemError(ValueError):
 
 @dataclass(frozen=True)
 class Step:
-    """One finished step: its result, what it cost and how long it took."""
+    """One finished step: its result, what it cost, how long it took and its model calls.
+
+    ``latency_ms`` is the time taken now; a cached call still lists its original time.
+    """
 
     name: StepName
     data: dict[str, Any]
     cost_usd: float
     latency_ms: float
+    calls: tuple[ModelCall, ...] = ()
 
 
 class AnswerPath(Protocol):
@@ -188,6 +196,14 @@ async def recorded_queries(settings: Settings, gateway: Gateway) -> RecordedQuer
     return RecordedQueries(dict(zip(questions, vectors, strict=True)), cost / len(questions))
 
 
+async def _trace_link(run: RunTree) -> str | None:
+    """Return the LangSmith page of ``run``, or ``None`` if it cannot be had in time."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(run.get_url), TRACE_LINK_SECONDS)
+    except Exception:  # a missing link must never cost the visitor the answer
+        return None
+
+
 class LiveAnswerer:
     """The offered systems behind one gateway."""
 
@@ -227,7 +243,13 @@ class LiveAnswerer:
     async def _embed_api(self, question: str) -> tuple[np.ndarray, float]:
         vector = self._recorded.vectors.get(question)
         if vector is not None:
-            return vector, self._recorded.cost_each
+            cost = self._recorded.cost_each
+            if (calls := current_calls()) is not None:
+                provider, model = EMBEDDER.provider, EMBEDDER.model
+                calls.append(
+                    ModelCall("embedding", model, provider, None, None, cost, None, cached=True)
+                )
+            return vector, cost
         vectors, cost = await self._embedder.embed_queries_with_cost([question])
         return vectors[0], cost
 
@@ -262,7 +284,13 @@ class LiveAnswerer:
             return {"ranking": ranking, "sources": self._sources(ranking, context_k)}
         return {"answer": result["answer"], "abstained": is_abstention(result["answer"]), **kept}
 
-    async def _produce(self, question: str, system: str, queue: asyncio.Queue) -> None:
+    async def _produce(
+        self,
+        question: str,
+        system: str,
+        queue: asyncio.Queue,
+        on_trace: Callable[[str], None] | None,
+    ) -> None:
         started = time.perf_counter()
 
         def lap() -> float:
@@ -271,9 +299,11 @@ class LiveAnswerer:
             elapsed, started = (now - started) * 1000, now
             return elapsed
 
-        with self._tracer.root(
+        root = self._tracer.root(
             f"live:{system}", kind="live", sample_key=question, inputs={"question": question}
-        ):
+        )
+        with root as run, recording() as calls:
+            link = asyncio.create_task(_trace_link(run)) if run and on_trace else None
             if system == ROUTER:
                 shape: Shape = classify(question)
                 config = self._corpus.configs[self._corpus.router.routes[shape]]
@@ -284,10 +314,20 @@ class LiveAnswerer:
             context_k = config.generation.context_k or 0 if config.generation else 0
             async for name, result in self._paths[config.name].steps(question):
                 data = self._data(name, result, context_k)
-                await queue.put(Step(name, data, result["cost_usd"], lap()))
+                await queue.put(Step(name, data, result["cost_usd"], lap(), tuple(calls)))
+                calls.clear()
+            if link and on_trace and (url := await link):
+                on_trace(url)
 
-    async def ask(self, question: str, system: str = ROUTER) -> AsyncIterator[Step]:
+    async def ask(
+        self,
+        question: str,
+        system: str = ROUTER,
+        on_trace: Callable[[str], None] | None = None,
+    ) -> AsyncIterator[Step]:
         """Answer ``question`` with ``system``, yielding each step as it finishes.
+
+        ``on_trace`` gets the address of the question's LangSmith trace, if it was traced.
 
         The work runs in its own task, so the trace around it opens and closes in one
         context; closing the iterator early cancels it and no further call is sent.
@@ -295,7 +335,7 @@ class LiveAnswerer:
         if system not in self.systems:
             raise UnknownSystemError(f"no system {system!r}; choose {', '.join(self.systems)}")
         queue: asyncio.Queue[Step | None] = asyncio.Queue()
-        task = asyncio.create_task(self._produce(question, system, queue))
+        task = asyncio.create_task(self._produce(question, system, queue, on_trace))
         task.add_done_callback(lambda _: queue.put_nowait(None))
         try:
             while (step := await queue.get()) is not None:

@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,15 @@ def test_spend_survives_reopen(tmp_path: Path) -> None:
     second = Ledger(path)
     assert second.total_spent() == pytest.approx(0.001)
     second.close()
+
+
+def test_paid_latency_is_that_of_the_first_paid_call(ledger: Ledger) -> None:
+    assert ledger.paid_latency_ms("h") is None
+    ledger.record(_entry(Category.GENERATION, 0.0, cache_hit=True))
+    assert ledger.paid_latency_ms("h") is None
+    for latency in (120.0, 900.0):  # the cache keeps the first reply, so its time is the one
+        ledger.record(replace(_entry(Category.GENERATION, 0.1), latency_ms=latency))
+    assert ledger.paid_latency_ms("h") == 120.0
 
 
 def test_timestamp_is_set() -> None:

@@ -20,6 +20,7 @@ from app.gateway.cache import ResponseCache, request_key
 from app.gateway.ledger import CallKind, CostSource, Ledger, LedgerEntry
 from app.gateway.models import PROVIDER_NAMES
 from app.gateway.pricing import PreflightReport, PriceSnapshot, estimate_cost, preflight
+from app.gateway.recording import ModelCall, current_calls
 
 RUN_APPROVAL_THRESHOLD_USD = 0.25
 _CHAT_SDK_KEYS = frozenset(
@@ -271,7 +272,25 @@ class Gateway:
                 }
             )
             span.end(outputs=result.response)
+            if (calls := current_calls()) is not None:
+                calls.append(self._model_call(kind, body, result))
             return result
+
+    def _model_call(self, kind: CallKind, body: Mapping[str, Any], result: CallResult) -> ModelCall:
+        usage = result.response.get("usage") or {}
+        latency_ms = result.latency_ms
+        if result.cache_hit:
+            latency_ms = self._ledger.paid_latency_ms(request_key(body))
+        return ModelCall(
+            kind=kind,
+            model=body["model"],
+            provider=result.response.get("provider"),
+            prompt_tokens=usage.get("prompt_tokens") or _rerank_tokens(body, usage) or None,
+            completion_tokens=usage.get("completion_tokens"),
+            cost_usd=result.cost_usd,
+            latency_ms=latency_ms,
+            cached=result.cache_hit,
+        )
 
     async def _execute(
         self, category: Category, kind: CallKind, body: Mapping[str, Any]

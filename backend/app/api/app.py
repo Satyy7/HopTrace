@@ -29,6 +29,7 @@ from app.api.schemas import (
     RunDetail,
     RunSummary,
     Spend,
+    StepProfiles,
     SystemInfo,
 )
 from app.checks import run_checks
@@ -212,6 +213,14 @@ def create_app(settings: Settings) -> FastAPI:
         if not tables:
             raise HTTPException(404, "no Pareto table yet; run: uv run hoptrace pareto <config>")
         return tables[0]
+
+    @app.get("/api/steps", response_model=StepProfiles)
+    def steps() -> dict[str, Any]:
+        """Return the newest profile of where each system's time and money go."""
+        profiles = catalog.artifacts("steps")
+        if not profiles:
+            raise HTTPException(404, "no step profile yet; run: uv run hoptrace step-profile")
+        return profiles[0]
 
     @app.get("/api/significance")
     def significance() -> list[dict[str, Any]]:

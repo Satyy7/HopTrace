@@ -167,3 +167,54 @@ class SystemInfo(BaseModel):
     description: str
     routes: dict[str, str] | None
     evaluated_run: str | None
+
+
+class Spread(BaseModel):
+    """The median and the 95th percentile, in milliseconds."""
+
+    p50: float
+    p95: float
+
+
+class Timing(BaseModel):
+    """Recorded time of the model calls, measured time of the rest, and both together.
+
+    ``model_ms`` and ``total_ms`` are null when a call has no time of its own because its
+    question was embedded in a batch with others.
+    """
+
+    model_ms: Spread | None
+    local_ms: Spread
+    total_ms: Spread | None
+
+
+class StepProfile(Timing):
+    """One step over the questions that took it; its cost is spread over all questions."""
+
+    step: str
+    questions: int
+    models: list[str]
+    calls: int
+    prompt_tokens: float | None
+    completion_tokens: float | None
+    cost_per_1k_usd: float
+
+
+class SystemProfile(Timing):
+    """One system's time and cost per question, and how they split into steps."""
+
+    system: str
+    config: str
+    questions: int
+    cost_per_1k_usd: float
+    steps: list[StepProfile]
+
+
+class StepProfiles(BaseModel):
+    """Where each live system's time and money go, replayed over ``questions`` questions."""
+
+    run_id: str
+    timestamp: str
+    split: str
+    questions: int
+    systems: list[SystemProfile]

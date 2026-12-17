@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS calls (
     ts TEXT NOT NULL
 )
 """
+_PAID_INDEX = (
+    "CREATE INDEX IF NOT EXISTS paid_by_request ON calls (request_hash) WHERE cache_hit = 0"
+)
 
 
 class Ledger:
@@ -77,6 +80,7 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path)
         self._conn.execute(_SCHEMA)
+        self._conn.execute(_PAID_INDEX)
         self._conn.commit()
 
     def record(self, entry: LedgerEntry) -> None:
@@ -101,6 +105,15 @@ class Ledger:
         today = datetime.now(UTC).date().isoformat()
         query = "SELECT TOTAL(cost_usd) FROM calls WHERE run_id = ? AND ts >= ?"
         return float(self._conn.execute(query, (run_id, today)).fetchone()[0])
+
+    def paid_latency_ms(self, request_hash: str) -> float | None:
+        """Return the response time of the call that first paid for ``request_hash``."""
+        row = self._conn.execute(
+            "SELECT latency_ms FROM calls WHERE cache_hit = 0 AND request_hash = ? "
+            "ORDER BY id LIMIT 1",
+            (request_hash,),
+        ).fetchone()
+        return None if row is None else row[0]
 
     def total_spent(self) -> float:
         """Return cumulative spend across all categories."""

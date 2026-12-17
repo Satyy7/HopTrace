@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +13,12 @@ from app.api.ask import MAX_QUESTION
 from app.config import Settings
 from app.gateway.budget import Category, CategoryCapError, DailyLimitError
 from app.gateway.client import OutOfCreditsError, UncachedCallError
+from app.gateway.recording import ModelCall
 from app.live import LiveUnavailableError, Step
 from app.retrieval.qdrant import QdrantError
 
-ROUTE = Step("route", {"shape": "lookup", "config": "c"}, 0.0, 1.0)
+CALL = ModelCall("chat", "m", "P", 50, 10, 3e-6, 700.0, cached=True)
+ROUTE = Step("route", {"shape": "lookup", "config": "c"}, 0.0, 1.0, (CALL,))
 
 
 class _Live:
@@ -25,6 +27,7 @@ class _Live:
     def __init__(self, settings: Settings) -> None:
         self.asked: list[tuple[str, str, bool]] = []
         self.error: Exception | None = None
+        self.trace_url: str | None = None
         self.unavailable: Exception | None = None
 
     async def __aenter__(self) -> "_Live":
@@ -42,11 +45,15 @@ class _Live:
         live = self
 
         class Answerer:
-            async def ask(self, question: str, system: str) -> AsyncIterator[Step]:
+            async def ask(
+                self, question: str, system: str, on_trace: Callable[[str], None]
+            ) -> AsyncIterator[Step]:
                 live.asked.append((question, system, replay))
                 yield ROUTE
                 if live.error:
                     raise live.error
+                if live.trace_url:
+                    on_trace(live.trace_url)
 
         return Answerer()
 
@@ -69,9 +76,19 @@ def test_steps_are_followed_by_the_totals(live: tuple[TestClient, _Live]) -> Non
     client, systems = live
     response = client.post("/api/ask", json={"question": "  Who?  "})
     step, done = _events(response.text)
-    assert step == ("route", {"data": ROUTE.data, "cost_usd": 0.0, "latency_ms": 1.0})
+    calls = [
+        {"kind": "chat", "model": "m", "provider": "P", "prompt_tokens": 50}
+        | {"completion_tokens": 10, "cost_usd": 3e-6, "latency_ms": 700.0, "cached": True}
+    ]
+    expected = {"data": ROUTE.data, "cost_usd": 0.0, "latency_ms": 1.0, "calls": calls}
+    assert step == ("route", expected)
     assert done[0] == "done" and done[1]["cost_usd"] == 0.0 and done[1]["replay"] is False
+    assert done[1]["trace_url"] is None
     assert systems.asked == [("Who?", "router", False)]
+
+    systems.trace_url = "https://smith.example/r/1"
+    _, done = _events(client.post("/api/ask", json={"question": "Who?"}).text)
+    assert done[1]["trace_url"] == "https://smith.example/r/1"
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,9 @@
 import asyncio
 import json
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from app.data.splits import make_splits
 from app.eval.config import load_config
 from app.eval.routed import load_router
 from app.gateway.client import UncachedCallError, _refusal
+from app.gateway.recording import ModelCall
 from app.gateway.tracing import Tracer
 from app.live import (
     CONFIGS,
@@ -26,6 +29,7 @@ from app.live import (
     LiveAnswerer,
     LiveSystems,
     LiveUnavailableError,
+    RecordedQueries,
     SearchPath,
     Step,
     UnknownSystemError,
@@ -33,6 +37,7 @@ from app.live import (
     recorded_queries,
 )
 from app.retrieval.qdrant import QdrantStore
+from app.step_profile import summarize
 
 OFF = Tracer(client=None, quota=None, project="test")
 QWEN = 'embedder = "qwen3-embedding-8b"\noutlets = "quota"\n[retrieval.hybrid]\n'
@@ -247,6 +252,122 @@ def test_every_system_answers_with_sources(live, openrouter_api) -> None:
     assert [s["chunk_id"] for s in retrieve["sources"]] == retrieve["ranking"][:2]
     assert set(retrieve["sources"][0]) >= {"source", "published_at", "title", "text"}
     assert all(s.latency_ms >= 0 for steps in answers.values() for s in steps)
+
+
+def test_a_replayed_step_lists_the_calls_first_paid_for(live, openrouter_api) -> None:
+    settings, configs, store = live
+    question = "Did Wired change its view after the launch?"
+
+    async def scenario(replay: bool) -> list[Step]:
+        async with (
+            store("http://qdrant") as qdrant,
+            openrouter_api.gateway(replay=replay) as gateway,
+        ):
+            corpus = await load_corpus(settings, qdrant, configs_dir=configs)
+            return await _collect(LiveAnswerer(corpus, gateway, OFF), question, "router")
+
+    paid, replayed = asyncio.run(scenario(False)), asyncio.run(scenario(True))
+    assert [(s.name, [c.kind for c in s.calls]) for s in paid] == [
+        ("route", []),
+        ("decompose", ["chat"]),
+        ("retrieve", ["embedding"]),
+        ("answer", ["chat"]),
+    ]
+    assert (paid[1].calls[0].prompt_tokens, paid[1].calls[0].completion_tokens) == (50, 10)
+    for first, again in zip(paid, replayed, strict=True):
+        assert first.cost_usd == pytest.approx(sum(c.cost_usd for c in first.calls))
+        assert not any(c.cached for c in first.calls)
+        assert [replace(c, cached=False) for c in again.calls] == list(first.calls)
+        assert all(c.cached and c.latency_ms is not None for c in again.calls)
+
+
+def test_a_recorded_embedding_has_a_price_but_no_time_of_its_own(live, openrouter_api) -> None:
+    settings, configs, store = live
+    vector = openrouter_api.vectors_for(["Who?"])[0]
+    recorded = RecordedQueries({"Who?": vector}, cost_each=2e-9)
+
+    async def scenario() -> list[Step]:
+        async with store("http://qdrant") as qdrant, openrouter_api.gateway() as gateway:
+            corpus = await load_corpus(settings, qdrant, configs_dir=configs)
+            return await _collect(
+                LiveAnswerer(corpus, gateway, OFF, recorded=recorded), "Who?", "hybrid"
+            )
+
+    [call] = asyncio.run(scenario())[0].calls
+    assert (call.kind, call.cost_usd, call.latency_ms) == ("embedding", 2e-9, None)
+
+
+@pytest.mark.parametrize("failing", [False, True])
+def test_a_traced_question_reports_its_page(live, openrouter_api, failing: bool) -> None:
+    settings, configs, store = live
+
+    class Run:
+        def get_url(self) -> str:
+            if failing:
+                raise ConnectionError("LangSmith is down")
+            return "https://smith.example/r/1"
+
+    class Traced:
+        @contextmanager
+        def root(self, *args: Any, **kwargs: Any) -> Iterator[Run]:
+            yield Run()
+
+    async def scenario() -> tuple[list[Step], list[str]]:
+        pages: list[str] = []
+        async with store("http://qdrant") as qdrant, openrouter_api.gateway() as gateway:
+            corpus = await load_corpus(settings, qdrant, configs_dir=configs)
+            answerer = LiveAnswerer(corpus, gateway, Traced())  # type: ignore[arg-type]
+            steps = [s async for s in answerer.ask("Who?", "hybrid", pages.append)]
+        return steps, pages
+
+    steps, pages = asyncio.run(scenario())
+    assert [s.name for s in steps] == ["retrieve", "answer"]  # answered either way
+    assert pages == ([] if failing else ["https://smith.example/r/1"])
+
+
+def test_step_profile_is_written_and_served(
+    live, openrouter_api, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings, configs, _ = live
+    router = load_router(configs / ROUTER_FILE)
+    for name in {*SYSTEMS.values(), *router.routes.values()}:
+        assert main(["eval", str(configs / f"{name}.toml"), "--split", "dev"]) == 0
+    sent = len(openrouter_api.sent)
+    assert main(["step-profile"]) == 0
+    assert len(openrouter_api.sent) == sent  # replayed for free
+    assert "replaying router" in capsys.readouterr().out
+
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        served = client.get("/api/steps").json()
+    assert served["split"] == "dev" and served["questions"] == 4
+    systems = {s["system"]: s for s in served["systems"]}
+    assert list(systems) == ["router", "hybrid", "agent", "naive"]
+    agent, hybrid = systems["agent"], systems["hybrid"]
+    assert [s["step"] for s in agent["steps"]] == ["decompose", "retrieve", "answer"]
+    assert agent["total_ms"]["p50"] >= agent["model_ms"]["p50"] > 0
+    assert agent["cost_per_1k_usd"] == pytest.approx(
+        sum(s["cost_per_1k_usd"] for s in agent["steps"])
+    )
+    # The hybrid's questions were embedded in one batch: priced, but not timed.
+    assert hybrid["steps"][0]["model_ms"] is None and hybrid["total_ms"] is None
+    assert hybrid["steps"][0]["cost_per_1k_usd"] > 0
+    assert hybrid["steps"][1]["model_ms"]["p50"] > 0
+
+
+def test_a_profile_spreads_cost_over_all_questions_and_time_over_those_that_took_the_step() -> None:
+    def call(ms: float, tokens: int) -> ModelCall:
+        return ModelCall("chat", "m", None, tokens, 2, 1e-6, ms, cached=True)
+
+    answer = Step("answer", {}, 1e-6, 5.0, (call(100.0, 10),))
+    split = Step("decompose", {}, 1e-6, 1.0, (call(300.0, 30),))
+    found = summarize([[answer], [split, answer]])
+    assert [s["step"] for s in found["steps"]] == ["decompose", "answer"]
+    first, second = found["steps"]
+    assert (first["questions"], first["calls"], first["prompt_tokens"]) == (1, 1, 30)
+    assert first["cost_per_1k_usd"] == pytest.approx(5e-4)
+    assert second["cost_per_1k_usd"] == pytest.approx(1e-3)
+    assert first["total_ms"] == {"p50": 301.0, "p95": 301.0}
+    assert found["total_ms"] == {"p50": (105 + 406) / 2, "p95": 406.0}
 
 
 def test_a_replay_gateway_refuses_unrecorded_dev_embeddings(live, openrouter_api) -> None:
