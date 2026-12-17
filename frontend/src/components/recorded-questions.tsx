@@ -2,11 +2,11 @@
 
 import { useState } from "react";
 
+import { Chips } from "@/components/chips";
 import { Source } from "@/components/source";
 import { ErrorState, Loading } from "@/components/states";
 import { type QueryRow, useRunQuestions } from "@/lib/api";
 import { QUESTION_TYPES } from "@/lib/systems";
-import { cn } from "@/lib/utils";
 
 const SHOWN = 4;
 
@@ -69,28 +69,16 @@ export function RecordedQuestions({
       <p className="mt-1 text-meta text-pencil">
         The evals answered every dev question, so these replay for $0 in demo mode.
       </p>
-      <div role="radiogroup" aria-label="Question type" className="mt-4 flex flex-wrap gap-1.5">
-        {QUESTION_TYPES.map((t) => (
-          <button
-            key={t.type}
-            type="button"
-            role="radio"
-            aria-checked={t.type === type}
-            onClick={() => {
-              setType(t.type);
-              setPage(0);
-            }}
-            className={cn(
-              "rounded-full border px-3 py-0.5 text-meta font-semibold",
-              t.type === type
-                ? "border-ink bg-ink text-paper"
-                : "border-rule text-pencil hover:border-pencil hover:text-ink",
-            )}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <Chips
+        label="Question type"
+        options={QUESTION_TYPES.map((t) => ({ value: t.type, label: t.label }))}
+        value={type}
+        onChange={(next) => {
+          setType(next);
+          setPage(0);
+        }}
+        className="mt-4"
+      />
       <div className="mt-4">{list}</div>
     </aside>
   );

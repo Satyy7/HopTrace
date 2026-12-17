@@ -11,6 +11,8 @@ import { cn } from "@/lib/utils";
 const PAGES = [
   { href: "/", label: "Overview" },
   { href: "/ablations", label: "Ablations" },
+  { href: "/pareto", label: "Cost and accuracy" },
+  { href: "/compare", label: "Compare" },
   { href: "/playground", label: "Playground" },
 ];
 
@@ -78,7 +80,7 @@ export function Sidebar() {
         </p>
       </div>
       <nav aria-label="Pages" className="px-3 pb-3 md:mt-6 md:pb-0">
-        <ul className="flex gap-1 md:flex-col">
+        <ul className="flex flex-wrap gap-1 md:flex-col">
           {PAGES.map((page) => {
             const active = page.href === "/" ? path === "/" : path.startsWith(page.href);
             return (
@@ -87,7 +89,7 @@ export function Sidebar() {
                   href={page.href}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "block rounded-sm border-l-2 px-3 py-1.5 font-semibold",
+                    "block rounded-sm border-l-2 px-3 py-1.5 font-semibold whitespace-nowrap",
                     active
                       ? "border-pen text-ink"
                       : "border-transparent text-pencil hover:text-ink",

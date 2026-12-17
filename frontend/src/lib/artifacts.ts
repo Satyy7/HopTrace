@@ -53,3 +53,23 @@ export interface ParetoTable {
   queries: number;
   systems: ParetoSystem[];
 }
+
+/** Two runs on the same questions, tested pair by pair; `diff` is `b` minus `a`. */
+export interface Comparison {
+  a: string;
+  b: string;
+  split: string;
+  half: "design" | "held-out" | null;
+  queries: number;
+  answers: {
+    a: number;
+    b: number;
+    diff: number;
+    diff_ci95: [number, number];
+    n: number;
+    only_a: number;
+    only_b: number;
+    /** Exact McNemar test, not corrected for multiple tests. */
+    mcnemar_p: number;
+  } | null;
+}
